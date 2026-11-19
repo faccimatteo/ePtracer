@@ -28,8 +28,8 @@
 
 #include <nghttp2/nghttp2.h>
 
-/* Large local windows: the bridge buffers whole messages anyway, and fewer
- * WINDOW_UPDATE round trips means less latency */
+/* Large local windows: the bridge buffers whole messages (all but streamed
+ * answers) anyway, and fewer WINDOW_UPDATE round trips means less latency */
 #define H2_LOCAL_WINDOW (16 * 1024 * 1024)
 #define H2_MAX_FIELDS   256
 
@@ -58,13 +58,39 @@ struct h2_stream {
 	char    *trailer_store;
 	nghttp2_nv *out_trailers;
 	size_t   n_out_trailers;
+	/* outgoing as it comes (h2_read_stream()): what is not sent yet, and
+	 * whether the end is known */
+	struct dbuf sout;
+	int      seof;
+
+	/* A request whose body is still coming BRIDGE_STREAM_AFTER_MS after its
+	 * head (a client or bidirectional gRPC stream) cannot be one HTTP/1.1
+	 * request for the proxy: it goes to the server directly, on a stream of
+	 * its own, both ways as it comes (h2_go_direct()). */
+	uint64_t begun_ms;          /* app session: when its head, or body bytes, last came */
+	int      headed;            /* srv session, direct: the app has the answer's head */
+	int      direct;            /* either session: a stream relayed directly */
+	int32_t  peer;              /* ... and the id of its other half */
+	struct h2_stream *next_open;
 };
 
 struct bridge_h2 {
 	struct bridge_flow *f;
 	nghttp2_session *app;
 	nghttp2_session *srv;
+	struct h2_stream *open;     /* app requests whose body has not ended */
+	int goaway;                 /* the server sent GOAWAY: no new stream */
 };
+
+static void h2_open_remove(struct bridge_h2 *h, struct h2_stream *st)
+{
+	for (struct h2_stream **pp = &h->open; *pp; pp = &(*pp)->next_open)
+		if (*pp == st) {
+			*pp = st->next_open;
+			st->next_open = NULL;
+			return;
+		}
+}
 
 static void h2_stream_free(struct h2_stream *st)
 {
@@ -76,6 +102,7 @@ static void h2_stream_free(struct h2_stream *st)
 	dbuf_free(&st->cookie);
 	dbuf_free(&st->trailers);
 	dbuf_free(&st->body);
+	dbuf_free(&st->sout);
 	free(st->out);
 	free(st->trailer_store);
 	free(st->out_trailers);
@@ -130,6 +157,29 @@ static ssize_t h2_read_body(nghttp2_session *session, int32_t stream_id, uint8_t
 	memcpy(buf, st->out + st->out_off, n);
 	st->out_off += n;
 	if (st->out_off == st->out_len) {
+		*data_flags |= NGHTTP2_DATA_FLAG_EOF;
+		if (st->n_out_trailers) {
+			*data_flags |= NGHTTP2_DATA_FLAG_NO_END_STREAM;
+			nghttp2_submit_trailer(session, stream_id, st->out_trailers,
+					       st->n_out_trailers);
+		}
+	}
+	return (ssize_t)n;
+}
+
+/* A body sent as it comes: what is there now; deferred while more may come */
+static ssize_t h2_read_stream(nghttp2_session *session, int32_t stream_id, uint8_t *buf,
+			      size_t length, uint32_t *data_flags, nghttp2_data_source *source,
+			      void *user)
+{
+	(void)user;
+	struct h2_stream *st = source->ptr;
+	size_t n = st->sout.len < length ? st->sout.len : length;
+	if (!n && !st->seof)
+		return NGHTTP2_ERR_DEFERRED;
+	memcpy(buf, st->sout.p, n);
+	dbuf_drop(&st->sout, n);
+	if (st->seof && !st->sout.len) {
 		*data_flags |= NGHTTP2_DATA_FLAG_EOF;
 		if (st->n_out_trailers) {
 			*data_flags |= NGHTTP2_DATA_FLAG_NO_END_STREAM;
@@ -287,7 +337,7 @@ static int h2_keep_trailers(struct h2_stream *st, const struct h1_field *t, size
 
 static int h2_app_begin_headers(nghttp2_session *s, const nghttp2_frame *fr, void *user)
 {
-	(void)user;
+	struct bridge_h2 *h = user;
 	if (fr->hd.type != NGHTTP2_HEADERS)
 		return 0;
 	struct h2_stream *st = nghttp2_session_get_stream_user_data(s, fr->hd.stream_id);
@@ -296,6 +346,9 @@ static int h2_app_begin_headers(nghttp2_session *s, const nghttp2_frame *fr, voi
 		if (!st)
 			return NGHTTP2_ERR_CALLBACK_FAILURE;
 		st->id = fr->hd.stream_id;
+		st->begun_ms = bridge_now_ms();
+		st->next_open = h->open;
+		h->open = st;
 		nghttp2_session_set_stream_user_data(s, fr->hd.stream_id, st);
 	} else if (st) {
 		st->in_trailers = 1;   /* request trailers: not carried (see top) */
@@ -335,8 +388,22 @@ static int h2_app_header(nghttp2_session *s, const nghttp2_frame *fr, const uint
 static int h2_app_data_chunk(nghttp2_session *s, uint8_t flags, int32_t id,
 			     const uint8_t *data, size_t len, void *user)
 {
-	(void)flags; (void)user;
+	(void)flags;
+	struct bridge_h2 *h = user;
 	struct h2_stream *st = nghttp2_session_get_stream_user_data(s, id);
+	if (st && st->direct) {
+		/* a stream relayed directly: on to the server as it comes */
+		struct h2_stream *peer = st->peer ?
+			nghttp2_session_get_stream_user_data(h->srv, st->peer) : NULL;
+		if (peer) {
+			if (dbuf_put(&peer->sout, data, len) != 0)
+				return NGHTTP2_ERR_CALLBACK_FAILURE;
+			nghttp2_session_resume_data(h->srv, st->peer);
+		}
+		return 0;
+	}
+	if (st)
+		st->begun_ms = bridge_now_ms();   /* still sending: an upload, not idle */
 	if (st && dbuf_put(&st->body, data, len) != 0)
 		return NGHTTP2_ERR_CALLBACK_FAILURE;
 	return 0;
@@ -391,8 +458,20 @@ static int h2_app_frame_recv(nghttp2_session *s, const nghttp2_frame *fr, void *
 	    !(fr->hd.flags & NGHTTP2_FLAG_END_STREAM))
 		return 0;
 	struct h2_stream *st = nghttp2_session_get_stream_user_data(s, fr->hd.stream_id);
+	if (st && st->direct && !st->complete) {
+		/* the app ended its side: so does the server stream */
+		st->complete = 1;
+		struct h2_stream *peer = st->peer ?
+			nghttp2_session_get_stream_user_data(h->srv, st->peer) : NULL;
+		if (peer) {
+			peer->seof = 1;
+			nghttp2_session_resume_data(h->srv, st->peer);
+		}
+		return 0;
+	}
 	if (st && !st->complete) {
 		st->complete = 1;
+		h2_open_remove(h, st);
 		h2_app_request(h, st);
 	}
 	return 0;
@@ -409,13 +488,36 @@ static int h2_app_stream_close(nghttp2_session *s, int32_t id, uint32_t error, v
 			struct bridge_msg *m = &f->msgs[i];
 			if (m->state == MSG_PENDING && m->app_stream == id) {
 				m->state = MSG_ABANDONED;
+				if (m->handed && m->req.len)
+					bridge_tomb_add(f, m);   /* a late forward is refused */
 				bridge_count(&bridge_stats.abandoned);
 				bridge_log("[bridge] %llu.%llu abandoned: the app reset its stream",
 					   (unsigned long long)f->id, (unsigned long long)m->n);
+			} else if (m->state == MSG_DELIVERED && m->app_stream == id && m->sstate &&
+				   !m->answered) {
+				/* a stream it no longer wants: the server's goes too */
+				m->answered = 1;
+				if (m->resp_state == 0)
+					bridge_h2_cancel_srv(f, m);
+				bridge_log("[bridge] %llu.%llu: the app reset its stream while it was "
+					   "being answered", (unsigned long long)f->id,
+					   (unsigned long long)m->n);
 			}
 		}
 	}
-	h2_stream_free(nghttp2_session_get_stream_user_data(s, id));
+	struct h2_stream *st = nghttp2_session_get_stream_user_data(s, id);
+	if (st) {
+		h2_open_remove(h, st);
+		if (st->direct && st->peer && error != NGHTTP2_NO_ERROR) {
+			struct h2_stream *peer = nghttp2_session_get_stream_user_data(h->srv, st->peer);
+			if (peer) {
+				peer->peer = 0;
+				nghttp2_submit_rst_stream(h->srv, NGHTTP2_FLAG_NONE, st->peer,
+							  NGHTTP2_CANCEL);
+			}
+		}
+	}
+	h2_stream_free(st);
 	nghttp2_session_set_stream_user_data(s, id, NULL);
 	return 0;
 }
@@ -464,12 +566,52 @@ static int h2_srv_header(nghttp2_session *s, const nghttp2_frame *fr, const uint
 	return h2_put_line(d, name, nl, value, vl) ? NGHTTP2_ERR_CALLBACK_FAILURE : 0;
 }
 
+/* The request a stream of the srv session answers, if it is still there */
+static struct bridge_msg *h2_srv_msg(struct bridge_h2 *h, const struct h2_stream *st)
+{
+	struct bridge_msg *m = st ? bridge_msg(h->f, st->msg) : NULL;
+	return m && m->srv_stream == st->id ? m : NULL;
+}
+
+/* Server payload: kept whole, or handed to the pump once the answer streams */
+static int h2_srv_data_chunk(nghttp2_session *s, uint8_t flags, int32_t id,
+			     const uint8_t *data, size_t len, void *user)
+{
+	(void)flags;
+	struct h2_stream *st = nghttp2_session_get_stream_user_data(s, id);
+	if (!st)
+		return 0;
+	if (st->direct) {
+		struct bridge_h2 *h = user;
+		struct h2_stream *peer = st->peer ?
+			nghttp2_session_get_stream_user_data(h->app, st->peer) : NULL;
+		if (peer) {
+			if (dbuf_put(&peer->sout, data, len) != 0)
+				return NGHTTP2_ERR_CALLBACK_FAILURE;
+			nghttp2_session_resume_data(h->app, st->peer);
+		}
+		return 0;
+	}
+	struct bridge_msg *m = h2_srv_msg(user, st);
+	struct dbuf *d = m && m->sstate ? &m->up_chunk : &st->body;
+	return dbuf_put(d, data, len) ? NGHTTP2_ERR_CALLBACK_FAILURE : 0;
+}
+
 /* The server's complete answer, as HTTP/1.1 for the proxy */
 static void h2_srv_response(struct bridge_h2 *h, struct h2_stream *st)
 {
-	struct bridge_msg *m = bridge_msg(h->f, st->msg);
-	if (!m || m->srv_stream != st->id)
+	struct bridge_msg *m = h2_srv_msg(h, st);
+	if (!m)
 		return;
+	if (m->sstate) {
+		/* streamed: the payload went to the pump already, only the end and
+		 * the trailers are left */
+		dbuf_free(&m->strailers);
+		if (st->trailers.len)
+			dbuf_put(&m->strailers, st->trailers.p, st->trailers.len);
+		m->resp_state = 1;
+		return;
+	}
 
 	struct dbuf r = { 0 };
 	char line[96];
@@ -477,23 +619,27 @@ static void h2_srv_response(struct bridge_h2 *h, struct h2_stream *st)
 	snprintf(line, sizeof(line), "HTTP/1.1 %d %s\r\n", st->status, h2_reason(st->status));
 	bad = dbuf_put(&r, line, strlen(line)) ||
 	      (st->head.len && dbuf_put(&r, st->head.p, st->head.len));
+	/* The trailers (gRPC's grpc-status) ride among the header fields: an
+	 * HTTP/1.1 proxy drops chunked trailers, and it shows these, editable.
+	 * Their names are kept to make them trailers again for the app. */
+	dbuf_free(&m->tnames);
 	if (st->trailers.len) {
-		/* trailers only exist in HTTP/1.1 with chunked transfer */
-		snprintf(line, sizeof(line), "%zx\r\n", st->body.len);
-		bad = bad || dbuf_put(&r, "transfer-encoding: chunked\r\n\r\n", 30) ||
-		      (st->body.len && (dbuf_put(&r, line, strlen(line)) ||
-					dbuf_put(&r, st->body.p, st->body.len) ||
-					dbuf_put(&r, "\r\n", 2))) ||
-		      dbuf_put(&r, "0\r\n", 3) || dbuf_put(&r, st->trailers.p, st->trailers.len) ||
-		      dbuf_put(&r, "\r\n", 2);
-	} else {
-		if (!st->is_head) {
-			snprintf(line, sizeof(line), "content-length: %zu\r\n", st->body.len);
-			bad = bad || dbuf_put(&r, line, strlen(line));
+		bad = bad || dbuf_put(&r, st->trailers.p, st->trailers.len);
+		for (const char *p = st->trailers.p, *end = p + st->trailers.len; p < end;) {
+			const char *le = memmem(p, (size_t)(end - p), "\r\n", 2);
+			const char *colon = memchr(p, ':', (size_t)((le ? le : end) - p));
+			if (colon)
+				bad = bad || dbuf_put(&m->tnames, p, (size_t)(colon - p)) ||
+				      dbuf_put(&m->tnames, "\n", 1);
+			p = le ? le + 2 : end;
 		}
-		bad = bad || dbuf_put(&r, "\r\n", 2) ||
-		      (st->body.len && !st->is_head && dbuf_put(&r, st->body.p, st->body.len));
 	}
+	if (!st->is_head) {
+		snprintf(line, sizeof(line), "content-length: %zu\r\n", st->body.len);
+		bad = bad || dbuf_put(&r, line, strlen(line));
+	}
+	bad = bad || dbuf_put(&r, "\r\n", 2) ||
+	      (st->body.len && !st->is_head && dbuf_put(&r, st->body.p, st->body.len));
 	if (bad) {
 		dbuf_free(&r);
 		m->resp_state = -1;
@@ -504,8 +650,40 @@ static void h2_srv_response(struct bridge_h2 *h, struct h2_stream *st)
 	m->resp_state = 1;
 }
 
+static int h2_direct_answer(struct bridge_h2 *h, struct h2_stream *st, int headers, int end);
+
 static int h2_srv_frame_recv(nghttp2_session *s, const nghttp2_frame *fr, void *user)
 {
+	if (fr->hd.type == NGHTTP2_GOAWAY) {
+		/* the server closes the connection: so does the app's side, the same
+		 * way, so that its next requests go on a new connection rather than
+		 * to streams this one can no longer open */
+		struct bridge_h2 *h = user;
+		bridge_log("[bridge] %llu: the server sent GOAWAY (%s, last stream %d): the app "
+			   "is told the same", (unsigned long long)h->f->id,
+			   nghttp2_http2_strerror(fr->goaway.error_code), fr->goaway.last_stream_id);
+		if (!h->goaway)
+			nghttp2_submit_goaway(h->app, NGHTTP2_FLAG_NONE,
+					      nghttp2_session_get_last_proc_stream_id(h->app),
+					      NGHTTP2_NO_ERROR, NULL, 0);
+		h->goaway = 1;
+		return 0;
+	}
+	if (fr->hd.type == NGHTTP2_HEADERS || fr->hd.type == NGHTTP2_DATA) {
+		struct h2_stream *st = nghttp2_session_get_stream_user_data(s, fr->hd.stream_id);
+		if (st && st->direct)
+			return h2_direct_answer(user, st, fr->hd.type == NGHTTP2_HEADERS,
+						!!(fr->hd.flags & NGHTTP2_FLAG_END_STREAM));
+	}
+	if (fr->hd.type == NGHTTP2_HEADERS && !(fr->hd.flags & NGHTTP2_FLAG_END_STREAM)) {
+		/* the final head of an answer whose body follows: from now on it
+		 * may turn out to be a stream (bridge_take_response()) */
+		struct h2_stream *st = nghttp2_session_get_stream_user_data(s, fr->hd.stream_id);
+		struct bridge_msg *m = h2_srv_msg(user, st);
+		if (m && st->status && !st->interim && !st->in_trailers && !m->headed_ms)
+			m->headed_ms = bridge_now_ms();
+		return 0;
+	}
 	if ((fr->hd.type != NGHTTP2_HEADERS && fr->hd.type != NGHTTP2_DATA) ||
 	    !(fr->hd.flags & NGHTTP2_FLAG_END_STREAM))
 		return 0;
@@ -522,11 +700,36 @@ static int h2_srv_stream_close(nghttp2_session *s, int32_t id, uint32_t error, v
 	(void)error;
 	struct bridge_h2 *h = user;
 	struct h2_stream *st = nghttp2_session_get_stream_user_data(s, id);
-	if (st && !st->complete) {
-		/* reset by the server, or GOAWAY: delivered, unanswered, never retried */
-		struct bridge_msg *m = bridge_msg(h->f, st->msg);
-		if (m && m->srv_stream == id)
+	if (st && st->direct) {
+		/* the server's half of a direct stream ended before its answer did:
+		 * so does the app's */
+		if (!st->complete && st->peer)
+			nghttp2_submit_rst_stream(h->app, NGHTTP2_FLAG_NONE, st->peer,
+						  error ? error : NGHTTP2_CANCEL);
+	} else if (st && !st->complete) {
+		/* reset by the server, or GOAWAY: delivered, unanswered, never retried
+		 * by us. The app gets the server's own reset, as it would without
+		 * ePtracer: REFUSED_STREAM tells it the request was not processed and
+		 * may go again on a new connection. The proxy gets a 502 saying so. */
+		struct bridge_msg *m = h2_srv_msg(h, st);
+		if (m) {
+			uint32_t code = error ? error : NGHTTP2_INTERNAL_ERROR;
 			m->resp_state = -1;
+			m->srv_why = code == NGHTTP2_REFUSED_STREAM ?
+				"ePtracer: the server refused the stream (REFUSED_STREAM, or beyond "
+				"its GOAWAY): not processed, the app retries it" :
+				"ePtracer: the server reset the stream before answering; the app "
+				"got the same reset";
+			bridge_log("[bridge] %llu.%llu: the server reset its stream (%s), the app "
+				   "gets the same reset", (unsigned long long)h->f->id,
+				   (unsigned long long)m->n, nghttp2_http2_strerror(code));
+			if (!m->answered && !m->sstate && m->app_stream &&
+			    nghttp2_session_get_stream_user_data(h->app, m->app_stream)) {
+				nghttp2_submit_rst_stream(h->app, NGHTTP2_FLAG_NONE, m->app_stream,
+							  code);
+				m->answered = 1;
+			}
+		}
 	}
 	h2_stream_free(st);
 	nghttp2_session_set_stream_user_data(s, id, NULL);
@@ -559,7 +762,7 @@ static struct bridge_h2 *bridge_h2_new(struct bridge_flow *f)
 
 	nghttp2_session_callbacks_set_on_begin_headers_callback(cb, h2_srv_begin_headers);
 	nghttp2_session_callbacks_set_on_header_callback(cb, h2_srv_header);
-	nghttp2_session_callbacks_set_on_data_chunk_recv_callback(cb, h2_app_data_chunk);
+	nghttp2_session_callbacks_set_on_data_chunk_recv_callback(cb, h2_srv_data_chunk);
 	nghttp2_session_callbacks_set_on_frame_recv_callback(cb, h2_srv_frame_recv);
 	nghttp2_session_callbacks_set_on_stream_close_callback(cb, h2_srv_stream_close);
 	if (nghttp2_session_client_new(&h->srv, cb, h) != 0)
@@ -568,7 +771,7 @@ static struct bridge_h2 *bridge_h2_new(struct bridge_flow *f)
 	cb = NULL;
 
 	nghttp2_settings_entry app_iv[] = {
-		{ NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS, 100 },
+		{ NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS, BRIDGE_FRONT_PARALLEL },
 		{ NGHTTP2_SETTINGS_INITIAL_WINDOW_SIZE, H2_LOCAL_WINDOW },
 	};
 	nghttp2_settings_entry srv_iv[] = {
@@ -624,14 +827,16 @@ static int bridge_h2_app_data(struct bridge_flow *f, const uint8_t *b, size_t n)
 {
 	if (nghttp2_session_mem_recv(f->h2->app, b, n) < 0)
 		return -1;
-	return h2_flush(f, f->h2->app, SPLICE_S2C);
+	/* a reset from the app may have cancelled a stream towards the server */
+	return h2_flush(f, f->h2->app, SPLICE_S2C) || h2_flush(f, f->h2->srv, SPLICE_C2S) ? -1 : 0;
 }
 
 static int bridge_h2_server_data(struct bridge_flow *f, const uint8_t *b, size_t n)
 {
 	if (nghttp2_session_mem_recv(f->h2->srv, b, n) < 0)
 		return -1;
-	return h2_flush(f, f->h2->srv, SPLICE_C2S);
+	/* a direct stream answers the app from here */
+	return h2_flush(f, f->h2->srv, SPLICE_C2S) || h2_flush(f, f->h2->app, SPLICE_S2C) ? -1 : 0;
 }
 
 /* The request the proxy released becomes a new stream towards the server */
@@ -719,13 +924,48 @@ out:
 	return rc;
 }
 
+/* Was this field one of the server's trailers (moved among the headers for
+ * the proxy by h2_srv_response())? Names are lower case on both sides. */
+static int h2_trailer_name(const struct bridge_msg *m, const char *name, size_t nl)
+{
+	for (const char *p = m->tnames.p, *end = p + m->tnames.len; p && p < end;) {
+		const char *le = memchr(p, '\n', (size_t)(end - p));
+		size_t l = (size_t)((le ? le : end) - p);
+		if (l == nl && !memcmp(p, name, nl))
+			return 1;
+		p = le ? le + 1 : end;
+	}
+	return 0;
+}
+
+/* No new stream can go to the server on this connection (GOAWAY) */
+static int bridge_h2_closing(struct bridge_flow *f)
+{
+	struct bridge_h2 *h = f->h2;
+	return h->goaway || !nghttp2_session_check_request_allowed(h->srv);
+}
+
+/* m was not sent: the app retries it on a new connection */
+static void bridge_h2_refuse_app(struct bridge_flow *f, struct bridge_msg *m)
+{
+	struct bridge_h2 *h = f->h2;
+	if (m->app_stream && nghttp2_session_get_stream_user_data(h->app, m->app_stream)) {
+		nghttp2_submit_rst_stream(h->app, NGHTTP2_FLAG_NONE, m->app_stream,
+					  NGHTTP2_REFUSED_STREAM);
+		h2_flush(f, h->app, SPLICE_S2C);
+	}
+	m->answered = 1;
+	m->srv_why = "ePtracer: the server was closing the app's connection (GOAWAY): "
+		     "not sent, the app retries it";
+}
+
 /* The proxy's answer goes back on the app's stream */
 static int bridge_h2_app_response(struct bridge_flow *f, struct bridge_msg *m,
 				  const char *resp, size_t len)
 {
 	struct bridge_h2 *h = f->h2;
-	if (!m->app_stream)
-		return 0;
+	if (!m->app_stream || m->srv_why)
+		return 0;   /* the app already had the server's reset */
 	struct h2_stream *st = nghttp2_session_get_stream_user_data(h->app, m->app_stream);
 	if (!st)
 		return 0;   /* the app reset that stream: nobody to answer */
@@ -754,6 +994,11 @@ static int bridge_h2_app_response(struct bridge_flow *f, struct bridge_msg *m,
 		if (h2_hop_by_hop(fl->name, fl->nl) ||
 		    (h2_is((uint8_t *)fl->name, fl->nl, "content-length") && !m->is_head))
 			continue;
+		if (h2_trailer_name(m, fl->name, fl->nl) && p->nt < H2_MAX_FIELDS) {
+			/* a server trailer carried among the headers: a trailer again */
+			p->t[p->nt++] = *fl;
+			continue;
+		}
 		nva[n++] = H2_NV(fl->name, fl->nl, fl->value, fl->vl);
 	}
 	if (!m->is_head) {
@@ -781,4 +1026,305 @@ out:
 	free(nva);
 	free(copy);
 	return rc;
+}
+
+/* ---- answers as they come ---------------------------------------------- */
+
+/* The app's stream m is answered on, if the app still has it */
+static struct h2_stream *h2_app_stream(struct bridge_flow *f, struct bridge_msg *m)
+{
+	if (!f->h2 || !m->app_stream)
+		return NULL;
+	return nghttp2_session_get_stream_user_data(f->h2->app, m->app_stream);
+}
+
+/* An HTTP/1.1 head opens the app's stream; its body follows as it comes */
+static int bridge_h2_app_stream_begin(struct bridge_flow *f, struct bridge_msg *m,
+				      const char *head, size_t len)
+{
+	struct h2_stream *st = h2_app_stream(f, m);
+	if (!st)
+		return 0;   /* the app reset that stream: nobody to answer */
+
+	char *copy = malloc(len + 1);
+	struct h1_field *fl = calloc(H2_MAX_FIELDS, sizeof(*fl));
+	nghttp2_nv *nva = calloc(H2_MAX_FIELDS + 1, sizeof(*nva));
+	size_t nf = 0, n = 0;
+	int rc = -1, status = 0;
+	if (!copy || !fl || !nva || len < 4)
+		goto out;
+	memcpy(copy, head, len);
+	copy[len] = '\0';
+	char *eol = strstr(copy, "\r\n");
+	if (!eol)
+		goto out;
+	*eol = '\0';
+	if (h2_status_ok(copy, &status) != 0 ||
+	    h2_fields(eol + 2, copy + len - 2, fl, &nf) != 0)
+		goto out;
+
+	char sbuf[8];
+	snprintf(sbuf, sizeof(sbuf), "%d", status);
+	nva[n++] = H2_NV(":status", 7, sbuf, strlen(sbuf));
+	for (size_t i = 0; i < nf; i++) {
+		/* the length is not known up front: the stream's end tells it */
+		if (h2_hop_by_hop(fl[i].name, fl[i].nl) ||
+		    h2_is((uint8_t *)fl[i].name, fl[i].nl, "content-length"))
+			continue;
+		nva[n++] = H2_NV(fl[i].name, fl[i].nl, fl[i].value, fl[i].vl);
+	}
+
+	free(st->out);
+	st->out = NULL;
+	st->out_len = st->out_off = 0;
+	st->sout.len = 0;
+	st->seof = 0;
+	nghttp2_data_provider prd = { .source.ptr = st, .read_callback = h2_read_stream };
+	if (nghttp2_submit_response(f->h2->app, m->app_stream, nva, n, &prd) != 0)
+		goto out;
+	rc = h2_flush(f, f->h2->app, SPLICE_S2C);
+out:
+	free(copy);
+	free(fl);
+	free(nva);
+	return rc;
+}
+
+static int bridge_h2_app_stream_data(struct bridge_flow *f, struct bridge_msg *m,
+				     const char *p, size_t n)
+{
+	struct h2_stream *st = h2_app_stream(f, m);
+	if (!st)
+		return 0;
+	if (dbuf_put(&st->sout, p, n) != 0)
+		return -1;
+	nghttp2_session_resume_data(f->h2->app, m->app_stream);
+	return h2_flush(f, f->h2->app, SPLICE_S2C);
+}
+
+/* The end, with the trailers ("name: value\r\n" lines, gRPC's status) if any */
+static int bridge_h2_app_stream_end(struct bridge_flow *f, struct bridge_msg *m,
+				    const char *trailers, size_t tlen)
+{
+	struct h2_stream *st = h2_app_stream(f, m);
+	if (!st)
+		return 0;
+	if (tlen) {
+		char *copy = malloc(tlen + 2);
+		struct h1_field *t = calloc(H2_MAX_FIELDS, sizeof(*t));
+		size_t nt = 0;
+		int bad = !copy || !t;
+		if (!bad) {
+			memcpy(copy, trailers, tlen);
+			bad = h2_fields(copy, copy + tlen, t, &nt) != 0;
+			free(st->trailer_store);
+			free(st->out_trailers);
+			st->trailer_store = NULL;
+			st->out_trailers = NULL;
+			st->n_out_trailers = 0;
+			bad = bad || (nt && h2_keep_trailers(st, t, nt) != 0);
+		}
+		free(copy);
+		free(t);
+		if (bad)
+			return -1;
+	}
+	st->seof = 1;
+	nghttp2_session_resume_data(f->h2->app, m->app_stream);
+	return h2_flush(f, f->h2->app, SPLICE_S2C);
+}
+
+static void bridge_h2_app_stream_abort(struct bridge_flow *f, struct bridge_msg *m)
+{
+	if (!h2_app_stream(f, m))
+		return;
+	nghttp2_submit_rst_stream(f->h2->app, NGHTTP2_FLAG_NONE, m->app_stream,
+				  NGHTTP2_INTERNAL_ERROR);
+	if (h2_flush(f, f->h2->app, SPLICE_S2C) != 0)
+		f->fail = 1;
+}
+
+/*
+ * The server's answer to m is to be streamed: its head as the proxy gets it
+ * (chunked, so trailers can follow the body), and from now on its payload goes
+ * to m->up_chunk, starting with what came so far.
+ */
+static int bridge_h2_stream_head(struct bridge_flow *f, struct bridge_msg *m, struct dbuf *head)
+{
+	struct h2_stream *st = m->srv_stream ?
+		nghttp2_session_get_stream_user_data(f->h2->srv, m->srv_stream) : NULL;
+	if (!st || !st->status)
+		return -1;
+	char line[96];
+	snprintf(line, sizeof(line), "HTTP/1.1 %d %s\r\n", st->status, h2_reason(st->status));
+	if (dbuf_put(head, line, strlen(line)) ||
+	    (st->head.len && dbuf_put(head, st->head.p, st->head.len)) ||
+	    dbuf_put(head, "transfer-encoding: chunked\r\n\r\n", 30))
+		return -1;
+	if (st->body.len && dbuf_put(&m->up_chunk, st->body.p, st->body.len))
+		return -1;
+	dbuf_free(&st->body);
+	return 0;
+}
+
+/* Cancel the server's stream of m: nobody wants the rest of its answer */
+static void bridge_h2_cancel_srv(struct bridge_flow *f, struct bridge_msg *m)
+{
+	if (!f->h2 || !m->srv_stream)
+		return;
+	nghttp2_submit_rst_stream(f->h2->srv, NGHTTP2_FLAG_NONE, m->srv_stream, NGHTTP2_CANCEL);
+	if (h2_flush(f, f->h2->srv, SPLICE_C2S) != 0)
+		f->fail = 1;
+}
+
+/* ---- requests that do not end: relayed directly ----------------------- */
+
+/* Header lines "name: value\r\n" (names lower case) as nghttp2 fields */
+static int h2_lines_nv(char *copy, size_t len, struct h1_field *fl, nghttp2_nv *nva, size_t *n,
+		       size_t cap)
+{
+	size_t nf = 0;
+	if (len && h2_fields(copy, copy + len, fl, &nf) != 0)
+		return -1;
+	for (size_t i = 0; i < nf && *n < cap; i++)
+		if (!h2_hop_by_hop(fl[i].name, fl[i].nl))
+			nva[(*n)++] = H2_NV(fl[i].name, fl[i].nl, fl[i].value, fl[i].vl);
+	return 0;
+}
+
+/* The server's answer on a direct stream, to the app's half as it comes */
+static int h2_direct_answer(struct bridge_h2 *h, struct h2_stream *st, int headers, int end)
+{
+	struct h2_stream *peer = st->peer ?
+		nghttp2_session_get_stream_user_data(h->app, st->peer) : NULL;
+	if (end)
+		st->complete = 1;
+	if (!peer)
+		return 0;   /* the app reset its half */
+
+	if (headers && !st->headed && !st->interim && st->status) {
+		/* the answer's head opens the app's half */
+		char sbuf[8];
+		char *copy = malloc(st->head.len + 1);
+		struct h1_field *fl = calloc(H2_MAX_FIELDS, sizeof(*fl));
+		nghttp2_nv *nva = calloc(H2_MAX_FIELDS + 1, sizeof(*nva));
+		size_t n = 0;
+		int rc = -1;
+		if (copy && fl && nva) {
+			memcpy(copy, st->head.p ? st->head.p : "", st->head.len);
+			snprintf(sbuf, sizeof(sbuf), "%d", st->status);
+			nva[n++] = H2_NV(":status", 7, sbuf, strlen(sbuf));
+			if (h2_lines_nv(copy, st->head.len, fl, nva, &n, H2_MAX_FIELDS + 1) == 0) {
+				st->headed = 1;
+				peer->seof = end;
+				nghttp2_data_provider prd = { .source.ptr = peer,
+							      .read_callback = h2_read_stream };
+				rc = nghttp2_submit_response(h->app, st->peer, nva, n, &prd);
+			}
+		}
+		free(copy);
+		free(fl);
+		free(nva);
+		if (rc != 0)
+			nghttp2_submit_rst_stream(h->app, NGHTTP2_FLAG_NONE, st->peer,
+						  NGHTTP2_INTERNAL_ERROR);
+		return 0;
+	}
+	if (end && st->headed) {
+		/* the end, after the payload; with the trailers (grpc-status) if any */
+		if (st->trailers.len && !peer->n_out_trailers) {
+			char *copy = malloc(st->trailers.len + 1);
+			struct h1_field *t = calloc(H2_MAX_FIELDS, sizeof(*t));
+			size_t nt = 0;
+			if (copy && t) {
+				memcpy(copy, st->trailers.p, st->trailers.len);
+				if (h2_fields(copy, copy + st->trailers.len, t, &nt) == 0 && nt)
+					h2_keep_trailers(peer, t, nt);
+			}
+			free(copy);
+			free(t);
+		}
+		peer->seof = 1;
+		nghttp2_session_resume_data(h->app, st->peer);
+	}
+	return 0;
+}
+
+/*
+ * An app request whose body has not ended, and whose app has sent nothing for
+ * BRIDGE_STREAM_AFTER_MS: a client or bidirectional stream (gRPC), which would
+ * wait forever for the end the proxy needs before it forwards anything. It
+ * goes to the server directly, on the app's session, both halves passed on as
+ * they come. Never handed to the proxy, it reaches the server once.
+ */
+static void h2_go_direct(struct bridge_h2 *h, struct h2_stream *st)
+{
+	struct bridge_flow *f = h->f;
+	struct h2_stream *srv = calloc(1, sizeof(*srv));
+	char *copy = malloc(st->head.len + st->cookie.len + 16);
+	struct h1_field *fl = calloc(H2_MAX_FIELDS, sizeof(*fl));
+	nghttp2_nv *nva = calloc(H2_MAX_FIELDS + 6, sizeof(*nva));
+	size_t n = 0;
+	int32_t id = -1;
+
+	h2_open_remove(h, st);
+	if (!srv || !copy || !fl || !nva || !st->method[0] || !st->path.len)
+		goto out;
+	const char *auth = st->authority.len ? st->authority.p : f->authority;
+	size_t al = st->authority.len ? st->authority.len : strlen(f->authority);
+	nva[n++] = H2_NV(":method", 7, st->method, strlen(st->method));
+	nva[n++] = H2_NV(":scheme", 7, "https", 5);
+	nva[n++] = H2_NV(":authority", 10, auth, al);
+	nva[n++] = H2_NV(":path", 5, st->path.p, st->path.len);
+	memcpy(copy, st->head.p ? st->head.p : "", st->head.len);
+	if (h2_lines_nv(copy, st->head.len, fl, nva, &n, H2_MAX_FIELDS + 5) != 0)
+		goto out;
+	if (st->cookie.len)
+		nva[n++] = H2_NV("cookie", 6, st->cookie.p, st->cookie.len);
+
+	srv->direct = 1;
+	srv->peer = st->id;
+	srv->sout = st->body;            /* what the app sent so far */
+	memset(&st->body, 0, sizeof(st->body));
+	srv->seof = st->complete;
+	nghttp2_data_provider prd = { .source.ptr = srv, .read_callback = h2_read_stream };
+	id = nghttp2_submit_request(h->srv, NULL, nva, n, &prd, srv);
+	if (id > 0) {
+		srv->id = id;
+		st->direct = 1;
+		st->peer = id;
+		srv = NULL;   /* the session's now */
+		char p[512];
+		snprintf(p, sizeof(p), "%.*s", (int)(st->path.len < 500 ? st->path.len : 500), st->path.p);
+		bridge_count(&bridge_stats.client_streams);
+		bridge_log("[bridge] %llu: %s %.*s%s: the app keeps sending on it (a bidirectional "
+			   "stream?): relayed to the server directly, as it comes — NOT through "
+			   "the proxy", (unsigned long long)f->id, st->method, (int)al, auth, p);
+	}
+out:
+	if (id <= 0)
+		nghttp2_submit_rst_stream(h->app, NGHTTP2_FLAG_NONE, st->id, NGHTTP2_REFUSED_STREAM);
+	h2_stream_free(srv);
+	free(copy);
+	free(fl);
+	free(nva);
+}
+
+/* Called often by the flow (with f->lock held): requests gone quiet */
+static void bridge_h2_tick(struct bridge_flow *f)
+{
+	struct bridge_h2 *h = f->h2;
+	if (!h || !h->open)
+		return;
+	uint64_t now = bridge_now_ms();
+	int moved = 0;
+	for (struct h2_stream *st = h->open, *next; st; st = next) {
+		next = st->next_open;
+		if (!st->complete && !st->direct && now - st->begun_ms >= BRIDGE_STREAM_AFTER_MS) {
+			h2_go_direct(h, st);
+			moved = 1;
+		}
+	}
+	if (moved && (h2_flush(f, h->srv, SPLICE_C2S) || h2_flush(f, h->app, SPLICE_S2C)))
+		f->fail = 1;
 }

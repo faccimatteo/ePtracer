@@ -77,7 +77,7 @@ def post(path, body):
 
 
 def scenario(name, args, srv_port, client, expect_server, relay_extra=(), mock_extra=(),
-             asserts=None, settle=0.3):
+             asserts=None, settle=0.3, tls12=False):
     """Run one scenario. `client(port, ctx)` returns whatever `asserts` needs.
     `expect_server` is the list of request lines the server must have seen."""
     print(f"[{name}]")
@@ -91,9 +91,10 @@ def scenario(name, args, srv_port, client, expect_server, relay_extra=(), mock_e
                           "--proxy-port", str(mock_port), "--bridge-port", str(bridge_port),
                           *relay_extra])
     core.RECEIVED.clear()
+    core.ACCEPTED.clear()
     result, err = None, None
     try:
-        result = client(rport, core.client_ctx(args.ca, keylog))
+        result = client(rport, core.client_ctx(args.ca, keylog, tls12=tls12))
     except (ssl.SSLError, OSError) as e:
         err = e
     time.sleep(settle)
@@ -195,12 +196,49 @@ def main():
     scenario("drop", args, srv_port, one_shot([get("/drop"), get("/after-drop")]),
              ["GET /after-drop HTTP/1.1"], mock_extra=["--drop-path", "/drop"], asserts=a_drop)
 
-    # 7. the target edited to another port: no request of the app, never delivered
+    # 7. the target edited to another port: not the app's request, so not on
+    # its session; ePtracer's own connection to that port finds nothing there
     def a_retarget(res, err, rl, ml):
-        check(res and b"400 Bad Request" in res[0], "proxy shows ePtracer's refusal (400)")
-        check("RETARGETED /retarget: 400" in ml, "refused at UPSTREAM")
+        check(res and b"502" in res[0], "proxy shows ePtracer's 502 (nothing on that port)")
+        check("RETARGETED /retarget: 502" in ml, "sent on a connection of its own, not delivered")
     scenario("target-edited", args, srv_port, one_shot([get("/retarget")]),
              [], mock_extra=["--retarget-path", "/retarget"], asserts=a_retarget)
+
+    # 7b. what the proxy's history shows: the real host and port, one connection
+    # per app connection however many requests it carries
+    def a_history(res, err, rl, ml):
+        check(err is None and res and len(res) == 3 and all(r and b"200 OK" in r for r in res),
+              "three answers")
+        connects = [l for l in ml.splitlines() if "] CONNECT " in l]
+        check(connects and all(l.endswith("CONNECT api.example.com:443") for l in connects),
+              f"CONNECT carries the real host and port ({connects})")
+        check(len(connects) == 1, f"one proxy connection for the three requests ({len(connects)})")
+    scenario("real-host-kept-alive", args, srv_port,
+             one_shot([get("/h1"), get("/h2"), get("/h3")]),
+             ["GET /h1 HTTP/1.1", "GET /h2 HTTP/1.1", "GET /h3 HTTP/1.1"], asserts=a_history)
+
+    # 7c. Repeater: a request of the proxy's own reaches the same server on a
+    # connection of ePtracer's own, and its answer comes back to the proxy
+    def a_repeater(res, err, rl, ml):
+        check(res and b"200 OK" in res[0], "the app's request answered")
+        check("REPEATER 200" in ml, "the Repeater copy was answered by the server")
+        check("not an app request, sent on a connection of its own: 200" in rl,
+              "sent outside the app's session")
+    scenario("repeater", args, srv_port, one_shot([get("/rep")]),
+             ["GET /rep HTTP/1.1", "GET /rep-repeater HTTP/1.1"],
+             mock_extra=["--repeater-path", "/rep"], asserts=a_repeater)
+
+    # 7c'. Repeater sent again: the connection of ePtracer's own is kept alive,
+    # the second send skips the TCP and TLS handshakes
+    def a_repeater_again(res, err, rl, ml):
+        check(ml.count("REPEATER 200") == 2, "both Repeater sends were answered")
+        check(len(core.ACCEPTED) == 2,
+              f"the app's connection and ONE of ePtracer's own ({len(core.ACCEPTED)} accepted)")
+    scenario("repeater-keepalive", args, srv_port, one_shot([get("/rep2")]),
+             ["GET /rep2 HTTP/1.1", "GET /rep2-repeater HTTP/1.1",
+              "GET /rep2-repeater2 HTTP/1.1"],
+             mock_extra=["--repeater-path", "/rep2", "--repeater-times", "2"],
+             asserts=a_repeater_again)
 
     # 8. the app gives up while the request sits in Intercept
     def abandon(port, ctx):
@@ -347,6 +385,136 @@ def main():
              ["GET /gateway HTTP/1.1", "WS IDENTIFX"],
              mock_extra=["--ws-replace", "HELLO=HOWDY", "--ws-replace", "IDENTIFY=IDENTIFX"],
              asserts=a_ws)
+
+    # 19. Server-Sent Events: an answer that keeps coming. Each event must
+    # reach the app as it comes, whether the proxy passes chunked answers on
+    # (19a) or holds them whole (19b: then ePtracer answers from the server);
+    # the connection then carries the next request as usual.
+    def sse_client(path):
+        def client(port, ctx):
+            raw = socket.create_connection(("127.0.0.1", port), timeout=15)
+            raw.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            tls = ctx.wrap_socket(raw, server_hostname=core.AUTHORITY)
+            t0 = time.time()
+            tls.sendall(get(path))
+            out = {"events": [], "t0": t0, "raw": b""}
+            buf = b""
+            while not buf.endswith(b"0\r\n\r\n"):
+                chunk = tls.recv(65536)
+                if not chunk:
+                    break
+                buf += chunk
+                for ev in (b"e1", b"e2", b"e3"):
+                    if b"data: " + ev in buf and ev not in [e for e, _ in out["events"]]:
+                        out["events"].append((ev, time.time()))
+            out["raw"] = buf
+            tls.sendall(get("/after-sse"))
+            out["after"] = core.read_http(tls)
+            tls.close()
+            return out
+        return client
+
+    def sse_asserts(path, how):
+        def a(res, err, rl, ml):
+            ended = core.SSE_LOG.get(path.encode(), 0)
+            evs = res["events"] if res else []
+            check(err is None and [e for e, _ in evs] == [b"e1", b"e2", b"e3"],
+                  f"every event reached the app ({[e for e, _ in evs]})")
+            check(evs and ended and evs[0][1] < ended,
+                  "the first event came while the server was still answering "
+                  f"({evs and round((evs[0][1] - res['t0']) * 1000)} ms)")
+            check(res and b"200 OK" in (res["after"] or b""),
+                  "the connection carried the next request afterwards")
+            check(how in rl, f"relay: '{how}'")
+        return a
+
+    scenario("sse-through-proxy", args, srv_port, sse_client("/sse-a"),
+             ["GET /sse-a HTTP/1.1", "GET /after-sse HTTP/1.1"],
+             mock_extra=["--stream-responses"],
+             asserts=sse_asserts("/sse-a", "the proxy passes the streamed answer on"))
+    scenario("sse-proxy-holds", args, srv_port, sse_client("/sse-b"),
+             ["GET /sse-b HTTP/1.1", "GET /after-sse HTTP/1.1"],
+             asserts=sse_asserts("/sse-b", "the proxy holds the streamed answer"))
+
+    # 20. Not HTTP at all over TLS (a vendor's binary protocol), with a server
+    # that speaks first: its greeting must reach the app at once, and the app's
+    # binary messages the server, without waiting for an HTTP head that never
+    # comes. Relayed without the proxy, as it cannot show them.
+    gsrv = socket.socket()
+    gsrv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    gsrv.bind(("127.0.0.1", 0))
+    gsrv.listen(8)
+    greeter_port = gsrv.getsockname()[1]
+
+    # TLS 1.2 on that one, as such vendor servers often still speak: the
+    # bridge re-seals every record with the 1.2 record layer
+    gctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    gctx.minimum_version = gctx.maximum_version = ssl.TLSVersion.TLSv1_2
+    gctx.set_ciphers("ECDHE-RSA-AES128-GCM-SHA256")
+    gctx.load_cert_chain(args.cert, args.key)
+
+    def greeter():
+        gsrv.settimeout(0.2)
+        while not stop_ev.is_set():
+            try:
+                raw, _ = gsrv.accept()
+            except socket.timeout:
+                continue
+            raw.settimeout(10)
+            try:
+                tls = gctx.wrap_socket(raw, server_side=True)
+                tls.sendall(b"\x01HELLO")
+                while True:
+                    data = tls.recv(65536)
+                    if not data:
+                        break
+                    core.RECEIVED.append(b"BIN " + data.hex().encode())
+                    tls.sendall(b"\x02" + data)
+            except (ssl.SSLError, OSError):
+                pass
+            finally:
+                raw.close()
+    threading.Thread(target=greeter, daemon=True).start()
+
+    def bin_client(wait_greeting):
+        def client(port, ctx):
+            raw = socket.create_connection(("127.0.0.1", port), timeout=5)
+            tls = ctx.wrap_socket(raw, server_hostname=core.AUTHORITY)
+            out = {}
+            if wait_greeting:
+                out["greeting"] = tls.recv(64)
+            tls.sendall(b"\x08\x01ping")
+            buf = b""
+            want = b"\x01HELLO\x02\x08\x01ping" if not wait_greeting else b"\x02\x08\x01ping"
+            while len(buf) < len(want):
+                chunk = tls.recv(64)
+                if not chunk:
+                    break
+                buf += chunk
+            out["rest"] = buf
+            tls.close()
+            return out
+        return client
+
+    def a_bin(wait_greeting):
+        def a(res, err, rl, ml):
+            check(err is None, f"no timeout ({err})")
+            if wait_greeting:
+                check(res and res.get("greeting") == b"\x01HELLO",
+                      f"the server's greeting reached the app before it said anything "
+                      f"({res and res.get('greeting')})")
+                check(res and res["rest"] == b"\x02\x08\x01ping", "the app's message was answered")
+            else:
+                check(res and res["rest"] == b"\x01HELLO\x02\x08\x01ping",
+                      f"greeting and answer both reached the app ({res and res['rest']})")
+            check("relayed without the proxy" in rl, "relayed without the proxy")
+            check("request" not in ml, "nothing was shown to the proxy as a request")
+        return a
+
+    scenario("binary-server-speaks-first", args, greeter_port, bin_client(True),
+             ["BIN 08017069" + "6e67"], asserts=a_bin(True), tls12=True)
+    scenario("binary-client-speaks-first", args, greeter_port, bin_client(False),
+             ["BIN 08017069" + "6e67"], asserts=a_bin(False), tls12=True)
 
     stop_ev.set()
     print("\n" + ("FAILED" if FAIL else "PASSED") + f" ({FAIL} failure{'s' if FAIL != 1 else ''})")

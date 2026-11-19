@@ -26,6 +26,10 @@ target exactly):
   --retarget-path P                  send P upstream to another port than the
                                      one the client asked for (a user editing
                                      the target in Repeater)
+  --repeater-path P                  after answering P, send a copy of it with
+                                     the path P-repeater on a new upstream
+                                     connection, as Repeater does; logged as
+                                     "REPEATER <status>"
   --delay-path P:SECONDS             hold it in "Intercept" before forwarding;
                                      logged as "DELAYED <status>"
   --close-after-response             close the client connection after every
@@ -35,6 +39,11 @@ target exactly):
                                      answer on (seen with Burp in the field)
   --hangup-once-path P               the first time, hang up on P without
                                      forwarding it
+  --stream-responses                 pass chunked answers on chunk by chunk as
+                                     they come (Burp's "streaming responses");
+                                     without it every answer is held whole
+  --drop-trailers                    drop the trailers of chunked answers, as
+                                     Caido does
   --ws-replace FROM=TO               after a 101, edit WebSocket messages in
                                      both directions (frames re-encoded, client
                                      frames re-masked); each message is logged
@@ -149,6 +158,51 @@ class Upstream:
         resp, self.buf = read_message(self.tls, self.buf, is_response=True)
         return resp
 
+    def exchange_stream(self, req, client):
+        """Like exchange(), but a chunked answer is passed to the client as it
+        comes, chunk by chunk (Burp's "streaming responses"). Returns the whole
+        answer when it is not chunked (the caller sends it), "streamed" once a
+        chunked one went through, None if the upstream went away."""
+        if self.tls is None:
+            self.open()
+        self.tls.sendall(req)
+        buf = self.buf
+        while b"\r\n\r\n" not in buf:
+            chunk = self.tls.recv(65536)
+            if not chunk:
+                return None
+            buf += chunk
+        head, _, rest = buf.partition(b"\r\n\r\n")
+        head += b"\r\n\r\n"
+        if b"transfer-encoding: chunked" not in head.lower():
+            resp, self.buf = read_message(self.tls, buf, is_response=True)
+            return resp
+        client.sendall(head.replace(b"\r\n", b"\r\nX-Burp-Mock: forwarded\r\n", 1))
+        log(f"STREAMING {status_of(head)}")
+        while True:
+            # pass on every chunk that is complete
+            while CRLF in rest:
+                size_line, _, after = rest.partition(CRLF)
+                size = int(size_line.split(b";")[0], 16)
+                if size == 0:
+                    if after.startswith(CRLF):
+                        end = 2
+                    elif b"\r\n\r\n" in after:
+                        end = after.index(b"\r\n\r\n") + 4
+                    else:
+                        break
+                    client.sendall(size_line + CRLF + after[:end])
+                    self.buf = after[end:]
+                    return "streamed"
+                if len(after) < size + 2:
+                    break
+                client.sendall(size_line + CRLF + after[:size + 2])
+                rest = after[size + 2:]
+            chunk = self.tls.recv(65536)
+            if not chunk:
+                return None
+            rest += chunk
+
     def close(self):
         if self.tls:
             try:
@@ -228,7 +282,7 @@ def handle_request(tls, req, authority, up, args):
 
     if path in args.retarget_path:
         host = authority.rsplit(":", 1)[0]
-        other = Upstream(*args.upstream, f"{host}:443")
+        other = Upstream(*args.upstream, f"{host}:8443")
         resp = other.exchange(req)
         other.close()
         log(f"RETARGETED {path}: {status_of(resp)}")
@@ -246,7 +300,13 @@ def handle_request(tls, req, authority, up, args):
         log(f"HOLDING {path} for {delay}s")
         time.sleep(delay)
 
-    resp = up.exchange(req)
+    if args.stream_responses:
+        resp = up.exchange_stream(req, tls)
+        if resp == "streamed":
+            log(f"STREAMED {path}")
+            return True
+    else:
+        resp = up.exchange(req)
     if delay:
         log(f"DELAYED {status_of(resp)}")
 
@@ -261,6 +321,9 @@ def handle_request(tls, req, authority, up, args):
         return False
     for frm, to in args.replace_resp:
         resp = resp.replace(frm.encode(), to.encode())
+    if args.drop_trailers and b"\r\n0\r\n" in resp:
+        # chunked trailers dropped, as Caido does
+        resp = resp[:resp.rindex(b"\r\n0\r\n") + 5] + b"\r\n"
     resp = resp.replace(b"\r\n", b"\r\nX-Burp-Mock: forwarded\r\n", 1)
     if args.close_after_response and not args.close_silently and status_of(resp) != "101":
         resp = resp.replace(b"\r\n", b"\r\nConnection: close\r\n", 1)
@@ -272,6 +335,16 @@ def handle_request(tls, req, authority, up, args):
     if status_of(resp) == "101":
         log("WS upgraded")
         return "ws"
+    if path in args.repeater_path:
+        # each send of the Repeater on an upstream connection of its own
+        for i in range(args.repeater_times):
+            suffix = "-repeater" + (str(i + 1) if i else "")
+            copy = req.replace(path.encode(), (path + suffix).encode(), 1)
+            other = Upstream(*args.upstream, authority)
+            try:
+                log(f"REPEATER {status_of(other.exchange(copy))}")
+            finally:
+                other.close()
     if args.close_after_response or args.close_silently:
         log("closing the client connection after the answer")
         return False
@@ -389,12 +462,16 @@ def main():
     ap.add_argument("--drop-path", action="append", default=[])
     ap.add_argument("--repeat-path", action="append", default=[])
     ap.add_argument("--retarget-path", action="append", default=[])
+    ap.add_argument("--repeater-path", action="append", default=[])
+    ap.add_argument("--repeater-times", type=int, default=1)
     ap.add_argument("--delay-path", action="append", default=[])
     ap.add_argument("--ws-replace", action="append", default=[])
     ap.add_argument("--close-after-response", action="store_true")
     ap.add_argument("--close-silently", action="store_true")
     ap.add_argument("--forward-then-close-path", action="append", default=[])
     ap.add_argument("--hangup-once-path", action="append", default=[])
+    ap.add_argument("--stream-responses", action="store_true")
+    ap.add_argument("--drop-trailers", action="store_true")
     ap.add_argument("--terminate", action="store_true", default=True)
     args = ap.parse_args()
     if args.upstream:

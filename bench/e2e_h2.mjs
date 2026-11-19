@@ -33,14 +33,63 @@ const RECEIVED = [];
 const server = http2.createSecureServer({
   key: fs.readFileSync(args.key), cert: fs.readFileSync(args.cert), allowHTTP1: false,
 });
+// A server-streaming gRPC call: messages over STREAM_MS, then the trailers.
+// STREAM_LOG records when it ended, or that the client went away before.
+const STREAM_AT = [0, 1500, 3000], STREAM_MS = 4500;
+const STREAM_LOG = {};
+function serveStream(stream, p) {
+  stream.respond({ ':status': 200, 'content-type': 'application/grpc' }, { waitForTrailers: true });
+  const timers = STREAM_AT.map((t, i) => setTimeout(() => {
+    if (!stream.closed) stream.write(`msg${i + 1};`);
+  }, t));
+  timers.push(setTimeout(() => {
+    if (stream.closed) return;
+    stream.on('wantTrailers', () => stream.sendTrailers({ 'grpc-status': '0' }));
+    stream.end();
+    STREAM_LOG[p] = { ended: Date.now() };
+  }, STREAM_MS));
+  stream.on('close', () => {
+    if (!STREAM_LOG[p]) STREAM_LOG[p] = { cancelled: Date.now() };
+    timers.forEach(clearTimeout);
+  });
+}
+
 server.on('stream', (stream, h) => {
   RECEIVED.push(`${h[':method']} ${h[':path']}`);
+  if (h[':path'].startsWith('/bidi')) {
+    // bidirectional stream: an answer for each message, as it comes
+    stream.on('error', () => {});
+    stream.respond({ ':status': 200, 'content-type': 'application/grpc' }, { waitForTrailers: true });
+    stream.on('data', d => { if (!stream.closed) stream.write(`ack:${d}`); });
+    stream.on('end', () => {
+      stream.on('wantTrailers', () => stream.sendTrailers({ 'grpc-status': '0' }));
+      stream.end();
+    });
+    return;
+  }
+  if (h[':path'].startsWith('/stream')) {
+    stream.on('error', () => {});
+    stream.resume();
+    stream.on('end', () => serveStream(stream, h[':path']));
+    return;
+  }
   const chunks = [];
   stream.on('data', c => chunks.push(c));
   stream.on('end', () => {
     const body = Buffer.concat(chunks);
     const info = JSON.stringify({ path: h[':path'], ua: h['user-agent'] || '',
                                   cookie: h.cookie || '', len: body.length, sha: sha(body) });
+    if (h[':path'] === '/rst') {
+      stream.close(http2.constants.NGHTTP2_INTERNAL_ERROR);   // reset, no answer
+      return;
+    }
+    if (h[':path'] === '/goaway') {
+      // answered, then the server closes the connection to new streams
+      stream.respond({ ':status': 200 });
+      stream.end(info);
+      stream.session.goaway(http2.constants.NGHTTP2_NO_ERROR, stream.id);
+      return;
+    }
     if (h[':path'] === '/trailers') {
       stream.respond({ ':status': 200, 'content-type': 'application/grpc' },
                      { waitForTrailers: true });
@@ -113,7 +162,7 @@ function request(client, reqPath, { method = 'GET', body = null, headers = {} } 
 }
 
 // ---- scenarios -------------------------------------------------------------
-async function scenario(name, { mockExtra = [], expect, run, asserts }) {
+async function scenario(name, { mockExtra = [], expect, run, asserts, sameTwice = false }) {
   console.log(`[${name}]`);
   const keylog = path.join(os.tmpdir(), `eptracer-h2-keylog-${process.pid}-${Date.now()}`);
   fs.writeFileSync(keylog, '');
@@ -141,8 +190,9 @@ async function scenario(name, { mockExtra = [], expect, run, asserts }) {
   check(alpn === 'h2', `app negotiated h2 with the real server (${alpn})`);
   const counts = {};
   for (const r of RECEIVED) counts[r] = (counts[r] || 0) + 1;
-  check(Object.values(counts).every(c => c <= 1),
-        `no request reached the server more than once (${JSON.stringify(counts)})`);
+  if (!sameTwice)
+    check(Object.values(counts).every(c => c <= 1),
+          `no request reached the server more than once (${JSON.stringify(counts)})`);
   check(JSON.stringify([...RECEIVED].sort()) === JSON.stringify([...expect].sort()),
         `server received exactly ${JSON.stringify(expect)}`);
   if (err) check(false, `client error: ${err.message}`);
@@ -227,6 +277,152 @@ await scenario('h2-drop', {
   },
 });
 
+// the server resets a delivered stream: the app gets that reset, not a 502
+await scenario('h2-server-resets-stream', {
+  expect: ['GET /rst', 'GET /ok'],
+  run: async c => {
+    const r = await request(c, '/rst');
+    return [r, await request(c, '/ok')];
+  },
+  asserts: ([r, ok], rl) => {
+    check(r.status !== 502 && r.error && /INTERNAL_ERROR/.test(r.error.message),
+          `the app got the server's RST_STREAM (${r.status} ${r.error && r.error.message})`);
+    check(ok.status === 200, 'the connection still serves the next stream');
+    check(rl.includes('the server reset its stream (INTERNAL_ERROR)'), 'logged with its code');
+  },
+});
+
+// the server sends GOAWAY while the proxy holds a request: that one is never
+// sent, the app gets REFUSED_STREAM (safe to retry) and the GOAWAY itself
+await scenario('h2-server-goaway-while-in-proxy', {
+  mockExtra: ['--delay-path', '/held:1.0'],
+  expect: ['GET /goaway'],
+  run: async c => {
+    let goaway = false;
+    c.on('goaway', () => { goaway = true; });
+    const held = request(c, '/held');
+    await sleep(100);
+    const g = await request(c, '/goaway');
+    const h = await held;
+    return { g, h, goaway: () => goaway };
+  },
+  asserts: ({ g, h, goaway }, rl, ml) => {
+    check(g.status === 200, 'the stream before the GOAWAY answered');
+    check(goaway(), 'the app got the GOAWAY');
+    check(h.status !== 502 && h.error && /REFUSED_STREAM/.test(h.error.message),
+          `the held one: REFUSED_STREAM, not a 502 (${h.status} ${h.error && h.error.message})`);
+    check(rl.includes('not delivered: the server is closing this connection'), 'never sent');
+    check(ml.includes('DELAYED 503'), 'the proxy was told why (503)');
+  },
+});
+
+// the app gives up on a request and sends the very same one again (search
+// suggestions as one types): the proxy forwards the abandoned copy first, it is
+// delivered as the live twin, and the twin gets that answer, not a 409
+await scenario('h2-abandoned-twin', {
+  mockExtra: ['--delay-path', '/twin:1.0'],
+  expect: ['POST /twin'],
+  run: async c => {
+    const body = Buffer.from('same-query');
+    const a = c.request({ ':method': 'POST', ':path': '/twin', 'user-agent': 'test-client' });
+    a.on('error', () => {});
+    a.end(body);
+    await sleep(300);
+    a.close(http2.constants.NGHTTP2_CANCEL);
+    await sleep(50);
+    return request(c, '/twin', { method: 'POST', body });
+  },
+  asserts: (r, rl, ml) => {
+    check(r.status === 200 && viaProxy(r), `the app got the server's answer (${r.status})`);
+    check(JSON.parse(r.body).path === '/twin', 'its body is the server answer');
+    check(rl.includes('asked for again by the app'), 'the copy still in the proxy served it');
+    check((ml.match(/HOLDING \/twin/g) || []).length === 1, 'the proxy saw it once');
+    check(!/ 40[9]|DELAYED 410/.test(ml), 'nothing refused');
+  },
+});
+
+// the same, but the app gives up at once, while the copy is still on its way
+// to the proxy: the request sent again is served by that copy all the same
+await scenario('h2-abandoned-on-its-way-twin', {
+  mockExtra: ['--delay-path', '/twin2:0.5'],
+  expect: ['POST /twin2'],
+  run: async c => {
+    const body = Buffer.from('same-query-2');
+    const a = c.request({ ':method': 'POST', ':path': '/twin2', 'user-agent': 'test-client' });
+    a.on('error', () => {});
+    a.end(body);
+    setImmediate(() => a.close(http2.constants.NGHTTP2_CANCEL));
+    return request(c, '/twin2', { method: 'POST', body });
+  },
+  asserts: (r, rl, ml) => {
+    check(r.status === 200 && viaProxy(r), `the app got the server's answer (${r.status})`);
+    check((ml.match(/HOLDING \/twin2/g) || []).length <= 1, 'the proxy saw it once at most');
+    check(!/ 40[9]|DELAYED 410/.test(ml) && !rl.includes('refused'), 'nothing refused');
+  },
+});
+
+// the proxy forwards the abandoned copy before the app asks again (an image
+// scrolled out and straight back in, Intercept off): the copy waits a moment,
+// then serves the request asked again; the proxy sees it once, no 410
+await scenario('h2-abandoned-forwarded-then-asked-again', {
+  mockExtra: ['--delay-path', '/twin3:0.2'],
+  expect: ['POST /twin3'],
+  run: async c => {
+    const body = Buffer.from('same-query-3');
+    const a = c.request({ ':method': 'POST', ':path': '/twin3', 'user-agent': 'test-client' });
+    a.on('error', () => {});
+    a.end(body);
+    await sleep(100);
+    a.close(http2.constants.NGHTTP2_CANCEL);
+    await sleep(600);                    // the proxy forwarded the copy meanwhile
+    return request(c, '/twin3', { method: 'POST', body });
+  },
+  asserts: (r, rl, ml) => {
+    check(r.status === 200 && viaProxy(r), `the app got the server's answer (${r.status})`);
+    check(rl.includes('waiting in case it asks again'), 'the copy waited');
+    check(rl.includes('asked for again by the app'), 'the copy served it');
+    check((ml.match(/HOLDING \/twin3/g) || []).length === 1, 'the proxy saw it once');
+    check(!/ 40[9]|DELAYED 410/.test(ml) && !rl.includes('refused'), 'nothing refused');
+  },
+});
+
+// search suggestions as one types: the app gives up on one for the next, same
+// start line, another body. Each copy is itself: the abandoned one is refused
+// (410), the next one delivered; never the abandoned body in the next one's place
+await scenario('h2-abandoned-then-another-body', {
+  mockExtra: ['--delay-path', '/sugg:0.3'],
+  expect: ['POST /sugg'],
+  run: async c => {
+    const a = c.request({ ':method': 'POST', ':path': '/sugg', 'user-agent': 'test-client' });
+    a.on('error', () => {});
+    a.end(Buffer.from('q=ca'));
+    await sleep(100);
+    a.close(http2.constants.NGHTTP2_CANCEL);
+    const r = await request(c, '/sugg', { method: 'POST', body: Buffer.from('q=cas') });
+    await sleep(2500);                   // the abandoned copy's wait runs out
+    return r;
+  },
+  asserts: (r, rl, ml) => {
+    check(r.status === 200 && viaProxy(r), `the next one answered by the server (${r.status})`);
+    check(JSON.parse(r.body).len === 5, `the server got the next one's body, not the abandoned one (${r.body})`);
+    check(!/ 409/.test(ml) && !rl.includes('refused: already delivered'), 'no 409');
+    check(ml.includes('DELAYED 410'), 'the abandoned copy refused (410)');
+  },
+});
+
+// the same request, sent again later (a static resource fetched twice): two
+// requests of the app, each delivered once, each answered
+await scenario('h2-same-request-twice', {
+  sameTwice: true,
+  expect: ['GET /static.png', 'GET /static.png'],
+  run: async c => [await request(c, '/static.png'), await request(c, '/static.png')],
+  asserts: ([a, b], rl) => {
+    check(a.status === 200 && b.status === 200 && viaProxy(a) && viaProxy(b),
+          `both answered through the proxy (${a.status}, ${b.status})`);
+    check(!rl.includes('refused'), 'neither refused');
+  },
+});
+
 // the app resets one stream while the proxy holds it in Intercept
 await (async () => {
   console.log('[h2-reset-while-in-proxy]');
@@ -245,7 +441,7 @@ await (async () => {
   await sleep(400);
   req.close(http2.constants.NGHTTP2_CANCEL);   // RST_STREAM: the app gives up
   const after = await request(c, '/after');      // the connection is still usable
-  await sleep(2000);                             // let the proxy forward the stale one
+  await sleep(3500);                             // the proxy forwards the stale one, refused after the grace
   c.close();
   await sleep(300);
   const rl = await stop(relay), ml = await stop(mock);
@@ -257,14 +453,16 @@ await (async () => {
   check(ml.includes('DELAYED 410'), 'late forward refused (410)');
 })();
 
-// Eight slow requests take every parallel slot towards the proxy, so a ninth
-// waits in ePtracer's queue; the app resets it there: the proxy never sees it.
+// As many slow requests as the streams the app is allowed (MAX_CONCURRENT_STREAMS,
+// 100) are all in the proxy at once: ePtracer queues none of them, so they take
+// one proxy delay in all, not one per batch. One more stream waits for a slot
+// and the app resets it while it waits: the proxy never sees it.
 await (async () => {
-  console.log('[h2-reset-while-queued]');
+  console.log('[h2-all-streams-in-proxy-at-once]');
   const keylog = path.join(os.tmpdir(), `eptracer-h2-keylog-${process.pid}-q`);
   fs.writeFileSync(keylog, '');
   const mockPort = await freePort(), bridgePort = await freePort();
-  const holds = Array.from({ length: 8 }, (_, i) => `/hold${i + 1}`);
+  const holds = Array.from({ length: 100 }, (_, i) => `/hold${i + 1}`);
   const mock = await start('python3', [path.join(HERE, 'burp_style_proxy.py'), '--port', String(mockPort),
     '--cert', args['proxy-cert'], '--key', args['proxy-key'], '--upstream', `127.0.0.1:${bridgePort}`,
     ...holds.flatMap(h => ['--delay-path', `${h}:1.0`])]);
@@ -272,6 +470,7 @@ await (async () => {
     '--proxy-port', String(mockPort), '--bridge-port', String(bridgePort)]);
   RECEIVED.length = 0;
   const c = connect(relay.port, keylog);
+  const t0 = Date.now();
   const slow = holds.map(h => request(c, h));
   await sleep(300);
   const q = c.request({ ':method': 'GET', ':path': '/queued', 'user-agent': 'test-client' });
@@ -279,14 +478,16 @@ await (async () => {
   await sleep(150);
   q.close(http2.constants.NGHTTP2_CANCEL);       // reset while waiting for a free slot
   const rs = await Promise.all(slow);
+  const took = Date.now() - t0;
   await sleep(300);
   c.close();
   await sleep(300);
   const rl = await stop(relay), ml = await stop(mock);
   fs.rmSync(keylog, { force: true });
-  check(rs.every(r => r.status === 200), 'the eight slow streams answered');
-  check(!RECEIVED.includes('GET /queued') && RECEIVED.length === 8,
-        `server received only the eight (${JSON.stringify(RECEIVED.sort())})`);
+  check(rs.every(r => r.status === 200), `the ${holds.length} slow streams answered`);
+  check(took < 4000, `all in the proxy at once: ${took} ms for ${holds.length} requests held 1 s each`);
+  check(!RECEIVED.includes('GET /queued') && RECEIVED.length === holds.length,
+        `server received only the ${holds.length} (${RECEIVED.length})`);
   check(!ml.includes('/queued'), 'the cancelled request was never even shown to the proxy');
 })();
 
@@ -365,6 +566,151 @@ await scenario('h2-trailers', {
   asserts: r => {
     check(r.status === 200 && viaProxy(r), 'gRPC-style call through the proxy');
     check(r.trailers && r.trailers['grpc-status'] === '0', `trailers reached the app (${JSON.stringify(r.trailers)})`);
+  },
+});
+
+// A proxy that drops HTTP/1.1 trailers (Caido): gRPC's status travels in
+// them, so they ride among the header fields to the proxy, and go back to the
+// app as trailers.
+await scenario('h2-trailers-proxy-drops-them', {
+  mockExtra: ['--drop-trailers'],
+  expect: ['POST /trailers'],
+  run: c => request(c, '/trailers', { method: 'POST', body: Buffer.from('\0\0\0\0\x05hello'),
+                                      headers: { 'content-type': 'application/grpc', te: 'trailers' } }),
+  asserts: r => {
+    check(r.status === 200 && viaProxy(r), 'gRPC-style call through the proxy');
+    check(r.trailers && r.trailers['grpc-status'] === '0' && r.trailers['grpc-message'] === 'ok',
+          `trailers reached the app as trailers (${JSON.stringify(r.trailers)})`);
+    check(!('grpc-status' in r.headers), 'and not as headers');
+  },
+});
+
+// A server-streaming call, noting when each piece reaches the app
+function streamCall(c, reqPath, { cancelAfterFirst = false } = {}) {
+  return new Promise(resolve => {
+    const t0 = Date.now();
+    const req = c.request({ ':method': 'POST', ':path': reqPath, 'user-agent': 'test-client',
+                            'content-type': 'application/grpc', te: 'trailers' });
+    const res = { status: 0, headers: {}, pieces: [], trailers: null, t0, error: null };
+    req.on('response', h => { res.status = h[':status']; res.headers = h; });
+    req.on('trailers', t => { res.trailers = t; });
+    req.on('data', d => {
+      res.pieces.push({ at: Date.now() - t0, data: d.toString() });
+      if (cancelAfterFirst) {
+        req.close(http2.constants.NGHTTP2_CANCEL);
+        setTimeout(() => resolve(res), 300);
+      }
+    });
+    req.on('end', () => resolve(res));
+    req.on('error', e => { res.error = e; resolve(res); });
+    req.on('close', () => setTimeout(() => resolve(res), 50));
+    req.end(Buffer.from('\0\0\0\0\x00'));
+  });
+}
+const bodyOf = r => r.pieces.map(p => p.data).join('');
+
+// The proxy passes a chunked answer on as it comes: so does ePtracer, both
+// ways. Each message reaches the app long before the server ends the call.
+await scenario('h2-stream-through-proxy', {
+  mockExtra: ['--stream-responses'],
+  expect: ['POST /stream-a'],
+  run: c => streamCall(c, '/stream-a'),
+  asserts: (r, rl, ml) => {
+    const ended = STREAM_LOG['/stream-a'] && STREAM_LOG['/stream-a'].ended;
+    const first = r.pieces.length ? r.pieces[0].at : -1;
+    check(r.status === 200 && viaProxy(r), 'answered through the proxy');
+    check(bodyOf(r) === 'msg1;msg2;msg3;', `every message reached the app (${bodyOf(r)})`);
+    check(first >= 0 && first < 2500 && r.t0 + first < ended,
+          `the first message came while the server was still answering (${first} ms)`);
+    check(r.trailers && r.trailers['grpc-status'] === '0', 'trailers at the end');
+    check(ml.includes('STREAMED /stream-a'), 'the proxy passed it on as it came');
+    check(rl.includes('the proxy passes the streamed answer on'), 'ePtracer saw the proxy stream it');
+  },
+});
+
+// The proxy holds the whole answer (Caido, Burp by default): the app would
+// starve, so it gets the stream from the server; the proxy still records it.
+await scenario('h2-stream-proxy-holds', {
+  expect: ['POST /stream-b'],
+  // gRPC keepalive: the app PINGs while the stream runs, and calls the
+  // connection dead if no ACK comes back
+  run: async c => {
+    const pings = [];
+    const timers = [1500, 3500].map(t => setTimeout(() => {
+      const sent = Date.now();
+      c.ping(err => pings.push(err ? -1 : Date.now() - sent));
+    }, t));
+    const r = await streamCall(c, '/stream-b');
+    timers.forEach(clearTimeout);
+    await sleep(1200);
+    r.pings = pings;
+    return r;
+  },
+  asserts: (r, rl, ml) => {
+    check(r.pings.length === 2 && r.pings.every(ms => ms >= 0 && ms < 1000),
+          `keepalive PINGs acknowledged during the stream (${JSON.stringify(r.pings)} ms)`);
+    const ended = STREAM_LOG['/stream-b'] && STREAM_LOG['/stream-b'].ended;
+    const first = r.pieces.length ? r.pieces[0].at : -1;
+    check(r.status === 200, `status 200 (${r.status})`);
+    check(bodyOf(r) === 'msg1;msg2;msg3;', `every message reached the app (${bodyOf(r)})`);
+    check(first >= 0 && r.t0 + first < ended,
+          `the app had messages before the server ended the call (${first} ms)`);
+    check(r.trailers && r.trailers['grpc-status'] === '0', 'trailers at the end');
+    check(rl.includes('the proxy holds the streamed answer'), 'answered from the server');
+    check(ml.includes('request POST /stream-b'), 'the proxy saw the request');
+  },
+});
+
+// The app cancels a stream it is being answered on: the server's stream goes
+// too, instead of running on for nobody.
+await scenario('h2-stream-app-cancels', {
+  mockExtra: ['--stream-responses'],
+  expect: ['POST /stream-c'],
+  run: async c => { const r = await streamCall(c, '/stream-c', { cancelAfterFirst: true });
+                    await sleep(500); return r; },
+  asserts: (r, rl) => {
+    const log = STREAM_LOG['/stream-c'] || {};
+    check(r.pieces.length >= 1, 'the first message arrived');
+    check(log.cancelled && !log.ended, 'the server stream was cancelled, not run to its end');
+    check(rl.includes('the app reset its stream while it was being answered'),
+          'ePtracer cancelled it on the server');
+  },
+});
+
+// A bidirectional stream (gRPC heartbeats): the app never ends its side and
+// waits for an answer to each message. A proxy needs a whole request before it
+// forwards anything, so this one goes to the server directly, both ways.
+await scenario('h2-bidirectional-stream', {
+  expect: ['POST /bidi', 'GET /after-bidi'],
+  run: async c => {
+    const req = c.request({ ':method': 'POST', ':path': '/bidi', 'user-agent': 'test-client',
+                            'content-type': 'application/grpc', te: 'trailers' }, { endStream: false });
+    const got = [], res = { acks: [], trailers: null, other: null };
+    req.on('data', d => got.push({ at: Date.now(), d: d.toString() }));
+    req.on('trailers', t => { res.trailers = t; });
+    const ended = new Promise(r => req.on('end', r));
+    for (let i = 1; i <= 3; i++) {
+      const sent = Date.now();
+      req.write(`hb${i}`);
+      await sleep(1500);
+      const ack = got.find(g => g.d.includes(`ack:hb${i}`));
+      res.acks.push(ack ? ack.at - sent : -1);
+    }
+    res.other = await request(c, '/after-bidi');   // the connection still serves the rest
+    req.end();
+    await Promise.race([ended, sleep(3000)]);
+    return res;
+  },
+  asserts: (r, rl, ml) => {
+    // the first message waits out the quiet second that tells a stream apart
+    check(r.acks.length === 3 && r.acks[0] >= 0 && r.acks[0] < 1500 &&
+          r.acks.slice(1).every(ms => ms >= 0 && ms < 500),
+          `every heartbeat answered (${JSON.stringify(r.acks)} ms)`);
+    check(r.trailers && r.trailers['grpc-status'] === '0', 'the stream ended with its trailers');
+    check(r.other && r.other.status === 200 && viaProxy(r.other),
+          'the other requests still go through the proxy');
+    check(rl.includes('relayed to the server directly'), 'relayed directly (logged)');
+    check(!ml.includes('/bidi'), 'the proxy never saw the stream');
   },
 });
 

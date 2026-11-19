@@ -40,6 +40,7 @@ AUTHORITY = "api.example.com"
 # start line of every request the real server received, to check that each one
 # arrives exactly once
 RECEIVED = []
+ACCEPTED = []   # one entry per TLS connection the server accepted
 
 
 # ---------------------------------------------------------------- server ----
@@ -93,6 +94,24 @@ def websocket(tls):
         tls.sendall(bytes([0x81, len(payload)]) + payload)
 
 
+SSE_AT, SSE_END = (0.0, 1.5, 3.0), 4.5
+SSE_LOG = {}   # path -> when the server ended the stream
+
+
+def sse(tls, path):
+    """Server-Sent Events: three events over SSE_END seconds, chunked."""
+    tls.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+                b"Transfer-Encoding: chunked\r\n\r\n")
+    t0 = time.time()
+    for i, at in enumerate(SSE_AT):
+        time.sleep(max(0.0, t0 + at - time.time()))
+        ev = b"data: e%d\n\n" % (i + 1)
+        tls.sendall(b"%x\r\n%s\r\n" % (len(ev), ev))
+    time.sleep(max(0.0, t0 + SSE_END - time.time()))
+    tls.sendall(b"0\r\n\r\n")
+    SSE_LOG[path] = time.time()
+
+
 def server_thread(srv, ctx, stop):
     srv.settimeout(0.2)
     while not stop.is_set():
@@ -107,6 +126,7 @@ def server_thread(srv, ctx, stop):
         except (ssl.SSLError, OSError):
             raw.close()
             continue
+        ACCEPTED.append(tls.session_reused)
         try:
             while True:
                 req = read_http(tls)
@@ -116,6 +136,9 @@ def server_thread(srv, ctx, stop):
                 if b"\r\nupgrade: websocket" in req.lower():
                     websocket(tls)
                     break
+                if req.startswith(b"GET /sse"):
+                    sse(tls, req.split(b" ", 2)[1])
+                    continue
                 size = 0
                 for line in req.split(b"\r\n"):
                     if line.lower().startswith(b"x-want-bytes:"):

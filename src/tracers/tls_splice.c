@@ -5,6 +5,7 @@
 #include "tls_splice.h"
 #include "tls_keys.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -53,6 +54,8 @@ struct tls_splice {
 	uint8_t  master_len;
 	int      have_master;
 	int      etm;                    /* TLS<=1.2 CBC: encrypt-then-MAC negotiated */
+	uint16_t suite;                  /* cipher suite as on the wire, for logs */
+	int      resumed;                /* TLS<=1.2: abbreviated handshake (server CCS first) */
 	struct splice_dir_state d[2];
 	struct tls_splice_stats st;
 	int      strict;         /* never relay client data that could not be opened */
@@ -222,6 +225,39 @@ const char *tls_splice_sni(const struct tls_splice *s) { return s->sni; }
 enum tls_cipher tls_splice_cipher(const struct tls_splice *s) { return s->cipher; }
 void tls_splice_get_stats(const struct tls_splice *s, struct tls_splice_stats *out) { *out = s->st; }
 
+uint64_t tls_splice_unseen(const struct tls_splice *s)
+{
+	uint64_t n = 0;
+
+	for (int i = 0; i < 2; i++)
+		if (!s->d[i].keyed)
+			n += s->d[i].unresolved;
+	return n;
+}
+
+int tls_splice_client_random(const struct tls_splice *s, uint8_t out[32])
+{
+	if (!s->have_client_random)
+		return 0;
+	memcpy(out, s->client_random, 32);
+	return 1;
+}
+
+void tls_splice_describe(const struct tls_splice *s, char *out, size_t cap)
+{
+	const char *v = s->version == TLS_VERSION_1_3 ? "1.3" :
+			s->version == TLS_VERSION_1_2 ? "1.2" :
+			s->version == TLS_VERSION_1_1 ? "1.1" :
+			s->version == TLS_VERSION_1_0 ? "1.0" : "?";
+
+	snprintf(out, cap, "TLS %s, suite 0x%04x%s, %s, client %s, server %s", v, s->suite,
+		 s->etm ? " (encrypt-then-MAC)" : "",
+		 s->version == TLS_VERSION_1_3 ? "handshake" :
+		 s->resumed ? "resumed session" : "full handshake",
+		 s->d[SPLICE_C2S].keyed ? "keyed" : "not keyed",
+		 s->d[SPLICE_S2C].keyed ? "keyed" : "not keyed");
+}
+
 /* ---- sealing towards a destination ------------------------------------- */
 
 static int splice_seal_and_forward(struct tls_splice *s, enum splice_dir dir, uint8_t inner_type,
@@ -278,6 +314,7 @@ static int splice_handle_handshake(struct tls_splice *s, enum splice_dir dir,
 		uint16_t suite = 0, version = 0;
 		int hrr = 0, etm = 0;
 		if (tls_parse_server_hello(rec, len, sr, &suite, &version, &hrr, &etm) == 0 && !hrr) {
+			s->suite = suite;
 			if (version == TLS_VERSION_1_3) {
 				s->cipher = tls_cipher_from_wire(suite);
 				s->version = TLS_VERSION_1_3;
@@ -504,8 +541,12 @@ static int splice_handle_active_tls12(struct tls_splice *s, enum splice_dir dir,
 	 * the rest of the handshake (Certificate, *KeyExchange, NewSessionTicket)
 	 * and the CCS record itself. Relay verbatim; the CCS flips the epoch. */
 	if (!d->ccs_seen) {
-		if (rec[0] == TLS_CT_CHANGE_CIPHER_SPEC)
+		if (rec[0] == TLS_CT_CHANGE_CIPHER_SPEC) {
+			/* the server switching first means an abbreviated handshake */
+			if (dir == SPLICE_S2C && !s->d[SPLICE_C2S].ccs_seen)
+				s->resumed = 1;
 			d->ccs_seen = 1;
+		}
 		s->st.records_verbatim[dir]++;
 		return splice_fwd(s, dir, rec, len);
 	}

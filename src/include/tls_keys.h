@@ -168,6 +168,11 @@ int tls_keys_resolve_tls12(__u32 pid, const __u8 client_random[TLS_KEYS_RANDOM_L
 			   uint64_t max_seq, struct tls_key_ctx *out,
 			   __u8 *master_out, __u8 *master_len_out);
 
+/* What the store holds for one connection (client_random may be NULL), for
+ * the log line of a connection whose records no secret opened. */
+void tls_keys_describe(__u32 pid, const __u8 client_random[TLS_KEYS_RANDOM_LEN],
+		       char *out, size_t cap);
+
 /* Number of stored entries (tests, stats). */
 size_t tls_keys_count(void);
 

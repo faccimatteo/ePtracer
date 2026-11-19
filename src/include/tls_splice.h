@@ -127,6 +127,14 @@ struct tls_splice_stats {
 };
 void tls_splice_get_stats(const struct tls_splice *s, struct tls_splice_stats *out);
 
+/* Encrypted records relayed without being opened, in directions whose key never
+ * resolved: what the owner could not see (and the proxy never got). */
+uint64_t tls_splice_unseen(const struct tls_splice *s);
+/* The ClientHello random, when it was seen: 1, otherwise 0 */
+int tls_splice_client_random(const struct tls_splice *s, uint8_t out[32]);
+/* Version, suite, handshake kind and key state, for logs */
+void tls_splice_describe(const struct tls_splice *s, char *out, size_t cap);
+
 /*
  * Parse helpers, exposed for the interceptor (which peeks the ClientHello before
  * deciding the mode) and for tests. Both take a full handshake record.

@@ -315,6 +315,37 @@ sudo ./eptracer -P $(pidof com.example.app) -H -I 8080
   sixteen million addresses of `127.0.0.0/8` and IPv6 offers a single loopback address. A socket
   the application pinned with `IPV6_V6ONLY` therefore cannot be intercepted, and its connection
   fails rather than going through untouched.
+- The redirect acts in `connect(2)`, so a connection that already exists when ePtracer starts
+  would never reach the proxy — and clients keep them alive for minutes (HTTP/2 pools, OkHttp,
+  Cronet, shared services). Once the redirect is attached, `tracers/conn_reset.c` dumps the TCP
+  sockets with `NETLINK_SOCK_DIAG`, keeps the target's (its uid for `--package`/`--uid`, the
+  socket inodes under `/proc/<pid>/fd` for `-P`, plus the followed processes with `-F`) that the
+  redirect would take (not loopback, on an intercepted port) and closes them with
+  `SOCK_DESTROY`, the mechanism behind `ss -K` and Android's netd. The app sees an aborted
+  connection and dials again, through the redirect.
+
+  Closing must not make a request reach the server twice: clients retry a request whose
+  connection broke before the answer, and the server may already have acted on it. So, in a
+  background thread, each connection is closed only once `tcp_info` shows it idle — nothing
+  unsent, unacknowledged or unread, the last data received more recent than the last data sent
+  (the server spoke last), and 3 s of silence both ways — and checked again every 250 ms
+  otherwise. To leave no window between that check and the close, the socket is frozen first:
+  ePtracer copies the target's descriptor (`pidfd_getfd`) and sets `TCP_REPAIR` with the send
+  queue selected, where the client's writes are queued but never transmitted. A second look
+  compares the data segment counters: if anything went out or came in since the first, the
+  socket is thawed and waits; otherwise it is destroyed, and a request written meanwhile dies
+  unsent and is retried on the new connection, through the proxy. A busy connection is watched
+  for as long as ePtracer runs: an HTTP/2 connection whose client answered the server's PING
+  last looks exactly like a request waiting for its answer, so it is only closed after the next
+  answer and silence — the request that woke it up bypasses the proxy, the following ones do
+  not. One that cannot be frozen is left open and reported.
+
+  What TCP cannot tell apart is an HTTP/2 connection whose last stream was answered while
+  another one is still waiting, silently, for more than 3 s; and a long poll or stream (SSE,
+  WebSocket, gRPC) whose answer started and then went quiet: the latter is reopened by the app
+  as after any network change. It needs `CONFIG_INET_DIAG_DESTROY` (always set on Android);
+  without it ePtracer says how many connections keep bypassing the proxy. `--keep-connections`
+  turns it off.
 - The redirect follows the same PID filter as the rest of ePtracer, so a child process the
   target forks is only intercepted with `-F/--follow-forks`.
 - The listener is bound to every address rather than to `127.0.0.1`, since each connection is
@@ -354,15 +385,74 @@ servers, destination `*`, host `127.0.0.1`, port `8082`; Caido: Upstream Proxies
 is configured on the app.
 
 - **At most once.** Every request the app sends reaches the server at most once, on the app's own
-  session, and only after the proxy decided. A second copy — Repeater, a proxy retry, a forward
-  that arrives after the app gave up, a target edited to another host — is refused, never
-  delivered twice. The point is to keep the stateless-HTTP contract intact: the server never sees
-  a non-idempotent request (a payment, a password change) more than once.
+  session, and only after the proxy decided. A second copy of a request still waiting for its
+  answer (a proxy retry) is refused with `409`, and a forward that arrives after the app gave up
+  with `410`: the app may already have sent it again. The point is to keep the stateless-HTTP
+  contract intact: the server never sees a non-idempotent request of the app (a payment, a
+  password change) more than once.
+- **What the proxy sees.** Each request reaches the proxy as `CONNECT host:port`, with the real
+  host and port, so the history, scope and site map show `https://api.example.com/...` and
+  nothing else. Requests share kept-alive connections to the proxy, one at a time on each, so the
+  number of connections follows the app's connections, not its requests. Nothing is added to the
+  request either: when the proxy forwards it, ePtracer recognises it among the requests it handed
+  over and that still wait for the same host and port: the same bytes, or else the same start line
+  (headers or body edited), the oldest first.
+- **Repeater and Intruder.** A request that matches none of the app's (Repeater, Intruder, a path or
+  target edited by hand, a copy sent after the app got its answer) is the proxy's own. It is sent
+  to the same server, at the address the app reached for that host (else resolved by the system:
+  on Android through netd, as a static binary has no `resolv.conf`), on a TLS connection of
+  ePtracer's own: never inside the app's session, so it carries no client certificate and the
+  server's certificate is not checked, as Burp does not check it. A server that requires mTLS
+  refuses it. These connections are kept alive once answered (16 of them, 30 s idle) and a new
+  one resumes the server's last TLS session, so a request sent again from Repeater skips the
+  TCP and TLS handshakes, several round trips from a phone. If a kept-alive connection turns out
+  closed by the server, a request that could not be written, or an idempotent one, goes on a new
+  connection; a POST that was written is never sent twice (`502`).
+  What cannot be told apart is a request *edited in Repeater* with exactly the same
+  start line as an app request still held in Intercept for the same host: it is delivered in that
+  request's place, and the app's own copy, when forwarded, takes the Repeater path instead.
+  Either way each one reaches the server once.
+- **The same request twice.** Delivered at most once applies to each request the app sends, not
+  to its content: the same request sent again later (a static resource fetched twice) is a new
+  request, delivered and answered again. An app that gives up on a request and asks for the very
+  same one again while the first copy is still in the proxy (an image scrolled out and back, a
+  search suggestion) has that copy serve the new request: the proxy sees it once, the server gets
+  it once, nothing is refused. This holds while the copy is still on its way to the proxy too.
+  On HTTP/2, a copy the proxy forwards after the app gave up waits up to 2 s for the app to ask
+  again before it is refused (`410`); with Intercept off the proxy forwards at once, and apps
+  often ask again within a second. If the copy was refused all the same, the request asked
+  again goes to the proxy once more, since it never reached the server.
 - **HTTP/1.1, HTTP/2 and WebSocket.** HTTP/2 is terminated on both legs with nghttp2: each stream
   becomes a request for the proxy and a new stream towards the server, answers routed by stream
   id. After a `101` the connection becomes a byte stream through the proxy (Burp's WebSockets
   history). The request is handed to the proxy byte for byte — ePtracer stays agnostic, so a
-  `Content-Encoding: gzip` body reaches the proxy compressed, for the proxy to display.
+  `Content-Encoding: gzip` body reaches the proxy compressed, for the proxy to display. An HTTP/2
+  answer's trailers (gRPC's `grpc-status`, which says whether the call succeeded) travel to the
+  proxy among its header fields, since HTTP/1.1 proxies drop chunked trailers (Caido does), and
+  go back to the app as trailers, as the proxy left them: visible and editable there. A stream
+  the server resets reaches the app as that same `RST_STREAM`, with its code, and the proxy gets a
+  `502` saying so. A server `GOAWAY` is passed on to the app, so its next requests go on a new
+  connection; a request the proxy releases after it is not sent (no stream can be opened any
+  more) and the app gets `REFUSED_STREAM`, which tells it to retry, the proxy a `503`.
+- **Streams.** An answer is normally passed on whole, so the proxy can show and edit it. One that
+  is still coming a second after its head — a gRPC server stream, Server-Sent Events, a long
+  download — is passed on as it comes instead: chunked to the proxy (an HTTP/2 answer's trailers,
+  such as `grpc-status`, travel in the last chunk), and from FRONT to the app as the proxy lets it
+  through. Many proxies hold every answer until it ends (Burp streams only the URLs listed under
+  "Streaming responses"), which would leave an app waiting on a stream that never ends, until it
+  gives up and reports that it has no connection. So if nothing of a streamed answer has come back
+  from the proxy two seconds after it started, the app gets it straight from the server, as it
+  comes, and the proxy only records it: such a stream is visible in the history but cannot be
+  edited. An app that cancels a stream cancels the server's too. The other way round, an HTTP/2
+  request whose body has not ended and from which nothing has come for a second is a client or
+  bidirectional stream (gRPC heartbeats): a proxy waits for a whole request before it forwards
+  anything, so the app would wait forever for answers to its messages. Such a stream goes to the
+  server directly, on the app's session, both halves as they come, and is never shown to the
+  proxy — so it reaches the server once.
+- **Not HTTP.** A connection whose first bytes cannot start an HTTP/1.x message (a method and a
+  space from the app, `HTTP/1.` from the server), or whose server speaks first with anything but
+  HTTP/2's SETTINGS, carries another protocol: it is relayed without the proxy at once, with
+  whatever either side already sent, instead of waiting for a header block that never comes.
 - **QUIC** rides UDP/443 and is not spliceable, so splice refuses the target's UDP/443 by default,
   making the app fall back to HTTP/2 over TCP; `--no-block-quic` leaves it flowing, uncaptured.
 - **Keys.** The key-derivation function is found by its NSS keylog labels (`CLIENT_TRAFFIC_SECRET_0`

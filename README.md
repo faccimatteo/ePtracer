@@ -143,6 +143,11 @@ sudo ./eptracer -P 4242 -I direct                             # no proxy: check 
   trust-store variables. For NSS apps it imports the CA into the app's own `cert9.db`. Nothing
   is installed machine-wide.
 - **Attached process (`-P`).** The app must already trust the proxy CA, or you use splice.
+- **Existing connections.** With `-P`, `--package` or `--uid`, connections the app opened
+  before ePtracer started are closed (`SOCK_DESTROY`, like `ss -K`), each only once idle, never
+  with a request in flight: no request reaches the server twice. The app reconnects and the new
+  connection goes through the proxy. A busy connection is watched until its first idle moment.
+  `--keep-connections` leaves them all alone.
 - **User.** The spawned process runs as the user behind `sudo`, not as root, so GUI and Electron
   apps start normally.
 - **Pinning.** A pinned app refuses this mode, because it is a real man in the middle. Use splice.
@@ -165,7 +170,16 @@ Set ePtracer as the proxy's **upstream proxy** at `127.0.0.1:8082`:
 
 Behaviour:
 
-- **At most once.** Repeats and retries are refused, never delivered twice.
+- **At most once.** A request of the app reaches the server once: a proxy retry or a late forward
+  is refused.
+- **Proxy history.** Only the real host and port (`https://api.example.com/...`), on kept-alive
+  connections.
+- **Repeater / Intruder.** They work: what is not an app request goes to the same server on a
+  connection of ePtracer's own (no mTLS client certificate there), kept alive for the next send.
+- **Streams.** gRPC streams, SSE and long downloads are passed on as they come. If the proxy holds
+  them until they end, as most do, the app gets them from the server after 2 s and the proxy only
+  records them (visible, not editable). Bidirectional gRPC streams go to the server directly.
+- **Other protocols over TLS.** Relayed as they are, without the proxy.
 - **QUIC.** UDP/443 is blocked so the app falls back to HTTP/2. `--no-block-quic` lets it through.
 - **`--splice-strict`.** Closes connections the proxy cannot see (no key, TLS 1.2, non-HTTP).
   Without it, they pass through uninspected.
@@ -223,6 +237,8 @@ Tested against Google Maps (Cronet, HTTP/2, pinned) and Etsy.
     --splice-hold-ms=<int>    splice: how long a client record waits for its key (default: 200)
     --no-block-quic           splice: do not refuse the target's UDP/443 (leave QUIC/HTTP3 flowing,
                               uncaptured)
+    --keep-connections        with -I: leave alone the connections the target opened before ePtracer
+                              started (by default they are closed, so the app reconnects through the proxy)
     --proxy-ca=<str>          proxy CA to trust for the spawned process (PEM or DER);
                               autodetected from the proxy when omitted
     --check                   check whether this kernel can run ePtracer and exit

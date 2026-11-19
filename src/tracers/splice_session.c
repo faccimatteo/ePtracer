@@ -149,8 +149,11 @@ static int splice_key_event(void *ctx, void *data, size_t size)
 	if (size < sizeof(*ev))
 		return 0;
 	if (tls_keys_add(ev) == 0)
-		log_debug("[k] %s captured for pid %u (%u bytes)", ev->label_name, ev->pid,
-			  ev->secret_len);
+		log_debug("[k] %s captured for pid %u (%u bytes, client random %s%02x%02x%02x%02x, "
+			  "source %u)", ev->label_name, ev->pid, ev->secret_len,
+			  ev->has_client_random ? "" : "none ",
+			  ev->client_random[0], ev->client_random[1], ev->client_random[2],
+			  ev->client_random[3], ev->source);
 	return 0;
 }
 

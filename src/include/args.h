@@ -28,6 +28,7 @@ struct arguments
 	char *package;
 	int   uid;
 	int   no_block_quic;
+	int   keep_connections;
 	int   verbose;
 	int   check;
 };
@@ -90,6 +91,7 @@ static int parse_args(int argc, char **argv, struct arguments *args)
 		OPT_STRING ( 0 , "package",         &args->package,         "trace every process of this Android app (its uid, from packages.list), started now or later", NULL, 0, 0),
 		OPT_INTEGER( 0 , "uid",             &args->uid,             "trace every process running as this uid", NULL, 0, 0),
 		OPT_BOOLEAN( 0 , "no-block-quic",   &args->no_block_quic,   "splice: do not refuse the target's UDP/443 (leave QUIC/HTTP3 flowing, uncaptured)", NULL, 0, 0),
+		OPT_BOOLEAN( 0 , "keep-connections", &args->keep_connections, "with -I: leave alone the connections the target opened before ePtracer started (by default they are closed, so the app reconnects through the proxy)", NULL, 0, 0),
 		OPT_BOOLEAN( 0 , "check",           &args->check,           "check whether this kernel can run ePtracer (BTF, ring buffers, every BPF program through the verifier) and exit", NULL, 0, 0),
 		OPT_BOOLEAN('v', "verbose",         &args->verbose,         "verbose debug output",          NULL, 0, 0),
 		OPT_END(),

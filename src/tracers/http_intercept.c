@@ -72,6 +72,9 @@ static int  intercept_cgroup_fd = -1;
 static volatile int intercept_running = 0;
 static unsigned long intercept_connections = 0;
 static unsigned long intercept_failed = 0;
+/* What intercept_push_config() published: the ports decide which pre-existing
+ * connections are worth closing */
+static struct intercept_config_t intercept_active_cfg;
 
 /* One redirect hook and how it ended up attached: BPF links are the modern
  * way, but they only exist from 5.7 onwards and ePtracer also runs on older
@@ -315,6 +318,7 @@ static int intercept_push_config(struct eptracer_bpf *skel, const char *port_spe
 			  strerror(errno));
 		return -1;
 	}
+	intercept_active_cfg = cfg;
 	return 0;
 }
 
@@ -1260,6 +1264,76 @@ fail:
 }
 
 /*
+ * http_intercept_reset_connections
+ *
+ * Description:
+ * Documented in include/http_intercept.h.
+ * */
+static pthread_t intercept_reset_thread;
+static int intercept_reset_started = 0;
+
+static void *intercept_reset_loop(void *arg)
+{
+	struct conn_reset_result r;
+	(void)arg;
+	conn_reset_run(&intercept_running, &r);
+
+	if (r.unsupported) {
+		log_warn("[!] %d connection%s opened before ePtracer started cannot be closed "
+			 "(kernel without CONFIG_INET_DIAG_DESTROY): %s bypass the proxy until "
+			 "the app reconnects", r.unsupported, r.unsupported == 1 ? "" : "s",
+			 r.unsupported == 1 ? "it keeps" : "they keep");
+	}
+	if (r.closed > 0)
+		log_info("[+] Closed %d connection%s the target opened before ePtracer started, "
+			 "each while idle: the app reconnects, through the proxy", r.closed,
+			 r.closed == 1 ? "" : "s");
+	/* the ones still busy at the stop were reported while waiting */
+	if (r.unfrozen > 0 && intercept_running)
+		log_warn("[!] %d connection%s opened before ePtracer started could not be frozen "
+			 "and %s left open: closing %s unfrozen could make a request reach the "
+			 "server twice. %s bypass the proxy until the app closes %s", r.unfrozen,
+			 r.unfrozen == 1 ? "" : "s", r.unfrozen == 1 ? "was" : "were",
+			 r.unfrozen == 1 ? "it" : "them", r.unfrozen == 1 ? "It keeps" : "They keep",
+			 r.unfrozen == 1 ? "it" : "them");
+	return NULL;
+}
+
+void http_intercept_reset_connections(int uid, pid_t pid, int tgids_fd)
+{
+	struct conn_reset_target t = {
+		.uid = uid, .pid = pid, .tgids_fd = tgids_fd,
+		.ports = intercept_active_cfg.ports,
+		.port_count = intercept_active_cfg.port_count,
+	};
+	int found;
+
+	if (!intercept_enabled || intercept_reset_started || (uid < 0 && pid <= 0))
+		return;
+
+	found = conn_reset_scan(&t);
+	if (found < 0) {
+		log_warn("[!] sock_diag is not available: connections opened before ePtracer "
+			 "started keep bypassing the proxy until the app closes them");
+		return;
+	}
+	if (found == 0)
+		return;
+
+	log_info("[+] %d connection%s opened before ePtracer started bypass%s the proxy: "
+		 "each is closed once idle, never with a request in flight, so the app "
+		 "reconnects through the proxy and no request is sent twice", found,
+		 found == 1 ? "" : "s", found == 1 ? "es" : "");
+	/* In the background: an idle connection needs a few seconds of silence,
+	 * a busy one may need far longer, and tracing must not wait for them */
+	if (pthread_create(&intercept_reset_thread, NULL, intercept_reset_loop, NULL) != 0) {
+		log_error("[!] Cannot start the thread closing the pre-existing connections");
+		return;
+	}
+	intercept_reset_started = 1;
+}
+
+/*
  * http_intercept_join
  *
  * Description:
@@ -1314,6 +1388,12 @@ void http_intercept_stop()
 
 	intercept_running = 0;
 
+	/* it polls intercept_running: it returns within a poll period */
+	if (intercept_reset_started) {
+		pthread_join(intercept_reset_thread, NULL);
+		intercept_reset_started = 0;
+	}
+
 	if (intercept_listen_fd >= 0)
 		shutdown(intercept_listen_fd, SHUT_RDWR);
 
@@ -1349,9 +1429,14 @@ void http_intercept_stop()
 		splice_bridge_get_stats(&st);
 		log_info("[+] TLS splice: %lu requests, %lu delivered once, %lu duplicates "
 			 "and %lu late forwards refused, %lu dropped by the proxy, %lu "
-			 "abandoned by the app, %lu flows relayed without the proxy",
+			 "abandoned by the app, %lu flows relayed without the proxy, %lu "
+			 "requests of the proxy's own (Repeater) sent directly, %lu answers "
+			 "streamed (%lu of them held by the proxy, so passed to the app "
+			 "directly), %lu HTTP/2 requests that never end (bidirectional "
+			 "streams) relayed directly",
 			 st.requests, st.delivered, st.rejected_duplicate, st.rejected_late,
-			 st.dropped_by_proxy, st.abandoned, st.bypassed);
+			 st.dropped_by_proxy, st.abandoned, st.bypassed, st.direct, st.streamed,
+			 st.streamed_direct, st.client_streams);
 	}
 	splice_stop();
 

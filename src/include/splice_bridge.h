@@ -9,14 +9,24 @@
  *  - The app's handshake reached the real server untouched (include/tls_splice.h);
  *    with the keys captured by eBPF the bridge reads each request the app sends.
  *  - FRONT: each request goes to the proxy as a client of the proxy would
- *    (CONNECT + TLS), untouched, on a connection of its own whose CONNECT port
- *    is unique to it: that port is the request's identity.
+ *    (CONNECT host:port + TLS), untouched, the real host and port: that is
+ *    all the proxy's history shows. One request at a time per connection,
+ *    kept alive for the next one to the same host.
  *  - UPSTREAM: the proxy is configured to use ePtracer as its upstream proxy. What
- *    the proxy forwards — edited or not — lands here; the proxy asks for the
- *    same port, which says which app connection and which request it is, and
- *    the request is sealed into that connection's session towards the server.
+ *    the proxy forwards — edited or not — lands here and is recognised among
+ *    the requests it was handed and that still wait (same bytes, else same
+ *    start line, the oldest first), then sealed into that request's own
+ *    connection towards the server. A request that matches none is the
+ *    proxy's own (Repeater, Intruder): it goes to the same server on a TLS
+ *    connection of ePtracer's own, never into the app's session.
  *  - The server's answer goes back the same way: to the proxy (which may edit
  *    it), then from FRONT to the app.
+ *  - An answer still coming 1 s after its head (a gRPC or SSE stream, a long
+ *    download) is passed on as it comes, not whole: chunked to the proxy, and
+ *    from FRONT to the app as the proxy lets it through. A proxy that holds it
+ *    instead (it buffers whole responses) would starve the app: if nothing of
+ *    it has come back 2 s later, the app gets it straight from the server and
+ *    the proxy only records it.
  *  - After a 101 (WebSocket) the connection is two byte streams, both through
  *    the proxy: app <-> FRONT, and the UPSTREAM connection that delivered the
  *    upgrade <-> the server. The proxy sees, holds and edits the messages as it
@@ -30,10 +40,11 @@
  *   DROPPED    the proxy answered the app without forwarding it (Drop, error),
  *   ABANDONED  the app went away before the proxy decided.
  * Only a PENDING request can be delivered, and the transition to DELIVERED and
- * the write to the server happen under the same lock (bridge_deliver()). So a
- * second copy of a request — Repeater, a proxy retry, a forward that comes
- * after the app gave up, a target edited to another port — is refused
- * (409 / 410 / 400 to the proxy) and never reaches the server. A request that
+ * the write to the server happen under the same lock (bridge_deliver()). A
+ * second copy of a request delivered and not answered yet (a retry of the
+ * proxy) is refused with 409, a late forward of one the app abandoned with 410:
+ * neither reaches the server. Once the app has its answer, an identical
+ * request is a Repeater one, sent on a connection of ePtracer's own. A request that
  * cannot be framed (not HTTP/1.x) is never sent twice either: it is relayed
  * once without the proxy, or the connection is closed under strict.
  */
@@ -66,10 +77,16 @@ struct splice_bridge_stats {
 	unsigned long delivered;         /* written to the server, once each */
 	unsigned long rejected_duplicate;/* already delivered: 409 */
 	unsigned long rejected_late;     /* dropped or abandoned before: 410 */
-	unsigned long rejected_unknown;  /* port never issued: 400 */
+	unsigned long direct;            /* the proxy's own (Repeater): sent on a
+	                                  * connection of ePtracer's own */
 	unsigned long dropped_by_proxy;
 	unsigned long abandoned;
 	unsigned long bypassed;          /* flows relayed without the proxy */
+	unsigned long streamed;          /* answers passed on as they came */
+	unsigned long streamed_direct;   /* ... of which the proxy held: the app
+	                                  * got them straight from the server */
+	unsigned long client_streams;    /* HTTP/2 requests that never end (bidi
+	                                  * gRPC): relayed directly, not proxied */
 };
 
 /* Start the UPSTREAM listener. Returns 0 or -1. */

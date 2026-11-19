@@ -83,9 +83,10 @@ static void on_term(int sig)
 	struct splice_bridge_stats st;
 	splice_bridge_get_stats(&st);
 	fprintf(stderr, "[stats] flows=%lu requests=%lu delivered=%lu dup=%lu late=%lu "
-		"unknown=%lu dropped=%lu abandoned=%lu bypassed=%lu\n",
+		"direct=%lu dropped=%lu abandoned=%lu bypassed=%lu streamed=%lu streamed_direct=%lu client_streams=%lu\n",
 		st.flows, st.requests, st.delivered, st.rejected_duplicate, st.rejected_late,
-		st.rejected_unknown, st.dropped_by_proxy, st.abandoned, st.bypassed);
+		st.direct, st.dropped_by_proxy, st.abandoned, st.bypassed, st.streamed,
+		st.streamed_direct, st.client_streams);
 	fflush(stderr);
 	_exit(0);
 }

@@ -41,6 +41,7 @@ static int drop_to_target_user(void);
 #include "tracers/syscall.c"
 #include "tracers/stacktrace.c"
 #include "tracers/http.c"
+#include "tracers/conn_reset.c"
 #include "tracers/http_intercept.c"
 #include "tracers/http_ca.c"
 #include "tracers/http_ca_detect.c"
@@ -830,6 +831,7 @@ int main(int argc, char **argv)
 	args.package = "";
 	args.uid = 0;
 	args.no_block_quic = false;
+	args.keep_connections = false;
 	args.verbose = false;
 	args.check = false;
 	
@@ -1062,9 +1064,17 @@ int main(int argc, char **argv)
 				splice_capture_uid((uid_t)target_uid);
 		}
 		if (http_intercept_start(skel, args.intercept, args.intercept_port,
-					 args.intercept_ports) < 0)
+					 args.intercept_ports) < 0) {
 			log_error("[!] Interception could not be started, the traced "
 				  "process keeps talking to the network directly");
+		} else if (!args.keep_connections && !(args.program && *args.program)) {
+			/* An attached target already has connections the redirect
+			 * never saw (a spawned one has none yet): close them, the
+			 * app dials again and lands on the proxy */
+			http_intercept_reset_connections(
+				target_uid, target_uid >= 0 ? 0 : (pid_t)atoi(process_id),
+				args.follow_forks ? bpf_map__fd(skel->maps.traced_tgids_map) : -1);
+		}
 	}
 
 	/* The trust store only matters when the proxy is a real man in the middle */

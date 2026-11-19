@@ -79,10 +79,33 @@ static enum h1_result h1_chunked(const char *buf, size_t len, size_t pos, size_t
 	}
 }
 
+/*
+ * Can these first bytes not start an HTTP/1.x message? A request starts with
+ * its method (upper case letters, as h1_frame() accepts them) and a space, a
+ * response with "HTTP/1.". This tells a binary protocol apart at once, instead
+ * of waiting for a blank line it may never send while its peer waits for the
+ * bytes held back.
+ */
+static int h1_bad_start(const char *buf, size_t len, enum h1_kind kind)
+{
+	if (kind == H1_RESPONSE)
+		return memcmp(buf, "HTTP/1.", len < 7 ? len : 7) != 0;
+	size_t i;
+	for (i = 0; i < len && i < sizeof(((struct h1_info *)0)->method); i++) {
+		if (buf[i] == ' ')
+			return i == 0;
+		if (!isupper((unsigned char)buf[i]))
+			return 1;
+	}
+	return i == sizeof(((struct h1_info *)0)->method);   /* no method is that long */
+}
+
 enum h1_result h1_frame(const char *buf, size_t len, enum h1_kind kind,
 			int request_was_head, struct h1_info *info)
 {
 	memset(info, 0, sizeof(*info));
+	if (h1_bad_start(buf, len, kind))
+		return H1_INVALID;
 
 	const char *hend = h1_find(buf, len, "\r\n\r\n", 4);
 	if (!hend)
@@ -171,4 +194,88 @@ enum h1_result h1_frame(const char *buf, size_t len, enum h1_kind kind,
 		return H1_COMPLETE;
 	}
 	return H1_UNTIL_CLOSE;
+}
+
+void h1_body_start(struct h1_body *b, enum h1_result r, const struct h1_info *info)
+{
+	memset(b, 0, sizeof(*b));
+	if (r == H1_UNTIL_CLOSE) {
+		b->mode = H1B_CLOSE;
+	} else if (info->chunked) {
+		b->mode = H1B_CHUNKED;
+	} else {
+		/* Content-Length (total is set as soon as the head is in), or none */
+		b->mode = H1B_LENGTH;
+		b->left = info->total > info->head_len ? info->total - info->head_len : 0;
+		b->done = b->left == 0;
+	}
+}
+
+long h1_body_feed(struct h1_body *b, const char *buf, size_t len, h1_body_emit data,
+		  h1_body_emit trailers, void *user)
+{
+	size_t pos = 0;
+
+	if (b->mode == H1B_CLOSE) {
+		if (len && data)
+			data(user, buf, len);
+		return (long)len;
+	}
+	if (b->mode == H1B_LENGTH) {
+		size_t n = len < b->left ? len : (size_t)b->left;
+		if (n && data)
+			data(user, buf, n);
+		b->left -= n;
+		b->done = b->left == 0;
+		return (long)n;
+	}
+
+	while (pos < len && !b->done) {
+		if (b->cstate == 0) {
+			/* chunk-size [; extensions] CRLF: the same checks as h1_chunked() */
+			const char *eol = h1_find(buf + pos, len - pos, "\r\n", 2);
+			if (!eol)
+				return len - pos > 1024 ? -1 : (long)pos;
+			if (!isxdigit((unsigned char)buf[pos]))
+				return -1;
+			char *stop;
+			unsigned long long size = strtoull(buf + pos, &stop, 16);
+			if (stop == buf + pos ||
+			    (stop < eol && *stop != ';' && *stop != ' ' && *stop != '\t') ||
+			    size > (unsigned long long)1 << 40)
+				return -1;
+			pos = (size_t)(eol - buf) + 2;
+			b->left = size;
+			b->cstate = size ? 1 : 3;
+		} else if (b->cstate == 1) {
+			size_t n = len - pos < b->left ? len - pos : (size_t)b->left;
+			if (data)
+				data(user, buf + pos, n);
+			pos += n;
+			b->left -= n;
+			if (!b->left)
+				b->cstate = 2;
+		} else if (b->cstate == 2) {
+			if (len - pos < 2)
+				return (long)pos;
+			if (buf[pos] != '\r' || buf[pos + 1] != '\n')
+				return -1;
+			pos += 2;
+			b->cstate = 0;
+		} else {
+			/* trailers, then the blank line */
+			if (len - pos >= 2 && buf[pos] == '\r' && buf[pos + 1] == '\n') {
+				b->done = 1;
+				return (long)(pos + 2);
+			}
+			const char *t = h1_find(buf + pos, len - pos, "\r\n\r\n", 4);
+			if (!t)
+				return len - pos > H1_MAX_HEAD ? -1 : (long)pos;
+			if (trailers)
+				trailers(user, buf + pos, (size_t)(t - (buf + pos)) + 2);
+			b->done = 1;
+			return (long)((size_t)(t - buf) + 4);
+		}
+	}
+	return (long)pos;
 }

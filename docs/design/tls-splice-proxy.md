@@ -337,12 +337,19 @@ ePtracer sta **sia davanti sia dietro** al proxy.
 - **UPSTREAM**: listener che il proxy usa come *upstream proxy* (Burp: Settings → Network →
   Connections → Upstream proxy; Caido: Upstream Proxies). Riceve `CONNECT host:<porta>`, termina il
   TLS del proxy con un certificato di ePtracer e legge la richiesta **dopo** le modifiche.
-- **Correlazione dei flussi, senza toccare la richiesta**: ogni richiesta va al proxy come
-  `CONNECT host:<una porta solo sua>`. Il proxy apre il suo upstream verso la stessa destinazione,
-  quindi la porta chiesta a UPSTREAM identifica la richiesta, anche se il proxy riusa o
-  moltiplica le connessioni. Una porta torna libera solo dopo 30 minuti e mai mentre la sua
-  richiesta è in attesa: una copia tardiva può indicare solo la propria richiesta, che la
-  rifiuta. Effetto visibile: in Burp il target ha quella porta invece di `:443`.
+- **Correlazione dei flussi, senza toccare la richiesta**: verso il proxy si apre
+  `CONNECT host:<porta reale>`, quindi la history mostra solo l'FQDN. Nessun identificativo
+  viaggia con la richiesta: UPSTREAM la riconosce dal contenuto, tra quelle consegnate al proxy
+  e senza risposta, per lo stesso host e porta. L'ordine è: stessi byte di una `PENDING`; stessi
+  byte di una già consegnata (duplicato, `409`); stessa start line di una `PENDING` (modificata
+  in Intercept), la più vecchia. Ciò che non corrisponde (Repeater, Intruder, target o path
+  modificati) va al server su una connessione TLS di ePtracer, verso l'indirizzo già usato
+  dall'app per quell'host, mai nella sessione dell'app. Queste connessioni restano aperte dopo
+  la risposta (pool di 16, 30 s di inattività) e una nuova riprende l'ultima sessione TLS del
+  server: un nuovo invio dal Repeater salta gli handshake TCP e TLS. Se il server ha chiuso la
+  connessione riusata, si ritenta su una nuova solo se la richiesta non è partita o è
+  idempotente; una POST già scritta non viene mai rimandata (`502`). Caso ambiguo: un Repeater con la stessa
+  start line di una richiesta ferma in Intercept sullo stesso host ne prende il posto.
 - **Risposte**: la risposta reale del server, decifrata, è servita da UPSTREAM al proxy →
   Intercept sulla risposta → arriva a FRONT → ricifrata verso l'app. L'app riceve esattamente
   ciò che il proxy ha rilasciato.
@@ -375,8 +382,9 @@ server reale (conta le richieste ricevute).
   avvengono sotto lo stesso lock (`bridge_deliver()`), l'unico punto del codice che può farla
   arrivare al server. Se la scrittura fallisce a metà, la richiesta resta `DELIVERED` e non
   viene mai ritentata.
-- Rifiuti verso il proxy: `409` già consegnata (Repeater, retry); `410` scartata o abbandonata
-  (inoltro tardivo); `400` porta mai assegnata (target modificato).
+- Rifiuti verso il proxy: `409` copia identica di una consegnata e ancora senza risposta
+  (retry del proxy); `410` inoltro tardivo di una richiesta che l'app ha abbandonato negli
+  ultimi 10 minuti (tombstone). Tutto il resto è una richiesta del proxy e passa diretta.
 - Ciò che non si può taggare (non HTTP/1.x, dopo un `101`) passa una volta senza proxy,
   oppure, con `strict`, la connessione viene chiusa.
 - Record del client che nessuna chiave apre ancora: attesa fino a `hold_ms`. I record di
@@ -413,14 +421,51 @@ termina quindi HTTP/2 su **entrambe** le gambe della sessione TLS dell'app
   (RFC 9113 §8.2.3); campi hop-by-hop rimossi; `Content-Length` ricalcolato dal body reale;
   trailer di risposta (`grpc-status`) portati come trailer chunked in HTTP/1.1.
 
+### 8.5 Risposte in streaming
+
+Una risposta passa di norma intera, così il proxy la mostra e la modifica. Quella ancora in corso 1 s
+dopo l'header (stream gRPC server-side, SSE, download lunghi) passa invece man mano che arriva
+(`bridge_pump()`): verso il proxy in chunked (per HTTP/2 i trailer, `grpc-status`, nell'ultimo
+chunk), e da FRONT all'app man mano che il proxy la lascia passare. Molti proxy trattengono la
+risposta finché non finisce (Burp inoltra in streaming solo gli URL in "Streaming responses"): uno
+stream che non finisce mai lascerebbe l'app senza risposta finché non dichiara di non avere rete.
+Quindi, se dopo 2 s dall'inizio dello streaming il proxy non ne ha restituito nulla, l'app la riceve
+direttamente dal server, man mano che arriva, e il proxy si limita a registrarla (visibile in
+history, non modificabile). Lo stesso se il proxy chiude la connessione prima di inoltrarla. Se l'app
+annulla lo stream, viene annullato anche quello verso il server.
+
+I trailer di una risposta HTTP/2 (`grpc-status` di gRPC, che dice se la chiamata è riuscita) vanno
+al proxy tra gli header, perché i proxy HTTP/1.1 scartano i trailer chunked (Caido lo fa), e tornano
+all'app come trailer, come il proxy li ha lasciati: lì sono visibili e modificabili.
+
+Reset e GOAWAY del server. Uno stream resettato dal server arriva all'app come lo stesso
+`RST_STREAM`, con il suo codice, e il proxy riceve un `502` che lo dice. Il `GOAWAY` del server
+passa all'app, così le sue richieste successive vanno su una nuova connessione; una richiesta che il
+proxy rilascia dopo non viene inviata (non si possono più aprire stream) e l'app riceve
+`REFUSED_STREAM`, che la autorizza a riprovare; il proxy riceve un `503`.
+
+Nell'altra direzione, una richiesta HTTP/2 il cui body non è finito e da cui non arriva nulla da 1 s è
+uno stream client o bidirezionale (heartbeat gRPC): il proxy aspetterebbe una richiesta completa che
+non arriva mai, e l'app le risposte ai suoi messaggi. Va al server direttamente, nella sessione
+dell'app, in entrambe le direzioni man mano; il proxy non lo vede, quindi arriva al server una volta
+sola. Una connessione che non è HTTP (primi byte che non possono iniziare un messaggio HTTP/1.x, o un
+server che parla per primo con qualcosa che non sono i SETTINGS di HTTP/2) passa subito senza proxy,
+con quanto ciascun lato aveva già mandato.
+
 ### 8.4 Connessioni verso il proxy
 
-Ogni richiesta viaggia verso il proxy su **una connessione FRONT tutta sua**, chiusa dopo la
-risposta. Le connessioni non vengono mai riusate: un proxy HTTP/1.1 può chiudere una connessione
-quando vuole (Burp lo fa con Discord, spesso senza annunciarlo), e non ci si ritrova mai a
-scrivere su una connessione che sta morendo. La risposta su una connessione è per forza quella
-della sua richiesta, quindi non serve nessun ordinamento. In HTTP/2 viaggiano fino a 8 richieste
-in parallelo; in HTTP/1.1 una alla volta, perché lì le risposte devono arrivare all'app in ordine.
+Su una connessione FRONT c'è **una sola richiesta alla volta**, quindi la risposta che arriva è
+per forza la sua e non serve nessun ordinamento. Dopo una risposta completa, senza
+`Connection: close`, la connessione torna in un pool per lo stesso host e viene riusata: il numero
+di connessioni verso il proxy segue le richieste in volo, non il totale. Un proxy HTTP/1.1 può
+chiudere una connessione quando vuole (Burp lo fa con Discord, spesso senza annunciarlo): una
+connessione del pool chiusa nel frattempo viene scartata prima di scriverci.
+
+In HTTP/2 viaggiano fino a 100 richieste in parallelo, ognuna sulla sua connessione FRONT: è lo
+stesso `MAX_CONCURRENT_STREAMS` dichiarato all'app, quindi ePtracer non mette mai in coda ciò che
+l'app ha mandato in parallelo. Con 8 (il valore precedente) le richieste in attesa del server
+procedevano a gruppi di 8: con 50–100 ms di latenza erano 2,6–4,3 volte più lente. In HTTP/1.1
+una alla volta, perché lì le risposte devono arrivare all'app in ordine.
 
 Se il proxy chiude una connessione senza rispondere:
 - **richiesta già consegnata**: l'app riceve la risposta vera del server, che UPSTREAM tiene da
@@ -428,7 +473,7 @@ Se il proxy chiude una connessione senza rispondere:
 - **non consegnata**: viene rimandata dopo 300 ms (se il proxy la inoltra nel frattempo, vale il
   caso precedente; una seconda copia verrebbe comunque rifiutata), al massimo 3 volte, poi `502`.
 
-Le richieste che l'app annulla mentre aspettano uno slot libero non vengono mostrate al proxy.
+Le richieste che l'app annulla prima di avere uno stream libero non vengono mostrate al proxy.
 
 ### 8.3 WebSocket
 

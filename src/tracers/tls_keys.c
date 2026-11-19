@@ -71,12 +71,17 @@ int tls_keys_add(const struct tls_secret_event_t *ev)
 	pthread_mutex_lock(&key_store_lock);
 	/* The same secret can be reported twice (two probes on one stack, or a
 	 * keylog file plus a probe): keep a single entry, upgraded with the client
-	 * random if the new report has it. */
+	 * random if the new report has it. The same secret under two different
+	 * client randoms is two connections, not a duplicate: a resumed TLS 1.2
+	 * session reuses the master secret of the session it resumes, and its
+	 * CLIENT_RANDOM line is the only thing that names the new connection. */
 	for (size_t i = 0; i < TLS_KEYS_CAPACITY; i++) {
 		struct key_entry *e = &key_store[i];
 		if (e->in_use && e->pid == ev->pid && e->label == label &&
 		    e->secret_len == ev->secret_len &&
-		    memcmp(e->secret, ev->secret, ev->secret_len) == 0) {
+		    memcmp(e->secret, ev->secret, ev->secret_len) == 0 &&
+		    !(e->has_client_random && ev->has_client_random &&
+		      memcmp(e->client_random, ev->client_random, TLS_KEYS_RANDOM_LEN) != 0)) {
 			if (!e->has_client_random && ev->has_client_random) {
 				e->has_client_random = 1;
 				memcpy(e->client_random, ev->client_random, TLS_KEYS_RANDOM_LEN);
@@ -403,8 +408,72 @@ int tls_keys_resolve_tls12(__u32 pid, const __u8 client_random[TLS_KEYS_RANDOM_L
 		}
 	}
 
+	/* 3. resumption: an abbreviated TLS 1.2 handshake keeps the master secret
+	 * of the session it resumes, so any master of this process may be it —
+	 * the trial open decides. Bound to this connection under a new entry, the
+	 * original one keeps naming its own. */
+	for (size_t i = 0; i < TLS_KEYS_CAPACITY && found; i++) {
+		struct key_entry *e = &key_store[i];
+		if (!e->in_use || e->pid != pid || e->label != TLS_LBL_TLS12_MASTER)
+			continue;
+		snapshot = *e;
+		if (keys_trial_open_tls12(&snapshot, client_random, server_random, cipher,
+					  version, is_server, etm, record, record_len, max_seq, out)) {
+			struct key_entry *n = &key_store[key_store_next];
+			key_store_next = (key_store_next + 1) % TLS_KEYS_CAPACITY;
+			*n = snapshot;
+			n->has_client_random = 1;
+			n->timestamp_ns = now;
+			memcpy(n->client_random, client_random, TLS_KEYS_RANDOM_LEN);
+			if (master_out) memcpy(master_out, snapshot.secret, snapshot.secret_len);
+			if (master_len_out) *master_len_out = snapshot.secret_len;
+			found = 0;
+		}
+	}
+
 	pthread_mutex_unlock(&key_store_lock);
 	return found;
+}
+
+void tls_keys_describe(__u32 pid, const __u8 client_random[TLS_KEYS_RANDOM_LEN],
+		       char *out, size_t cap)
+{
+	unsigned exact = 0, exact_labels = 0, masters = 0, unbound = 0, of_pid = 0;
+	char crs[64] = "";
+	size_t crl = 0;
+
+	pthread_mutex_lock(&key_store_lock);
+	for (size_t i = 0; i < TLS_KEYS_CAPACITY; i++) {
+		const struct key_entry *e = &key_store[i];
+
+		if (!e->in_use || (e->pid != pid && e->pid != 0))
+			continue;
+		of_pid++;
+		if (e->label == TLS_LBL_TLS12_MASTER) {
+			masters++;
+			if (!e->has_client_random)
+				unbound++;
+			else if (crl + 10 < sizeof(crs))
+				crl += (size_t)snprintf(crs + crl, sizeof(crs) - crl, " %02x%02x%02x%02x",
+							e->client_random[0], e->client_random[1],
+							e->client_random[2], e->client_random[3]);
+		}
+		if (client_random && e->has_client_random &&
+		    memcmp(e->client_random, client_random, TLS_KEYS_RANDOM_LEN) == 0) {
+			exact++;
+			exact_labels |= 1u << (e->label & 31);
+		}
+	}
+	pthread_mutex_unlock(&key_store_lock);
+
+	snprintf(out, cap, "%u secret%s for its client random %02x%02x%02x%02x (labels 0x%x); "
+		 "the process has %u in store, %u TLS 1.2 master%s (%u without a client "
+		 "random; bound to%s)",
+		 exact, exact == 1 ? "" : "s",
+		 client_random ? client_random[0] : 0, client_random ? client_random[1] : 0,
+		 client_random ? client_random[2] : 0, client_random ? client_random[3] : 0,
+		 exact_labels, of_pid, masters, masters == 1 ? "" : "s", unbound,
+		 crl ? crs : " none");
 }
 
 /* Two secrets from one handshake are derived microseconds apart */

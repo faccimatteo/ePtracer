@@ -241,6 +241,65 @@ static void test_sibling(void)
 	      memcmp(ctx.secret, s2c, 32) == 0, "second lookup is exact (bound)");
 }
 
+/* A TLS 1.2 client record of the connection (master, cr, sr), seq 0 */
+static size_t make_record12(const uint8_t *master, const uint8_t *cr, const uint8_t *sr,
+			    uint8_t *rec, size_t cap)
+{
+	struct tls_key_ctx ctx;
+	size_t len = 0;
+
+	tls12_key_ctx_init(&ctx, TLS_AES_128_GCM_SHA256, TLS_VERSION_1_2, master, 48,
+			   cr, sr, 0, 0);
+	tls_record_seal(&ctx, (const uint8_t *)"PRI * HTTP/2.0", 14, TLS_CT_APPLICATION_DATA,
+			rec, cap, &len);
+	return len;
+}
+
+static void add_master(__u32 pid, const uint8_t *cr, const uint8_t *master)
+{
+	struct tls_secret_event_t ev;
+
+	memset(&ev, 0, sizeof(ev));
+	ev.pid = pid;
+	ev.label = TLS_LBL_TLS12_MASTER;
+	ev.secret_len = 48;
+	ev.has_client_random = cr != NULL;
+	if (cr)
+		memcpy(ev.client_random, cr, 32);
+	memcpy(ev.secret, master, 48);
+	tls_keys_add(&ev);
+}
+
+static void test_tls12_resumption(void)
+{
+	printf("[TLS 1.2 resumption: same master secret, new client random]\n");
+	tls_keys_reset();
+
+	uint8_t master[48], cr1[32], cr2[32], cr3[32], sr[32], rec[512];
+	struct tls_key_ctx ctx;
+	size_t rlen;
+	RAND_bytes(master, 48); RAND_bytes(cr1, 32); RAND_bytes(cr2, 32);
+	RAND_bytes(cr3, 32); RAND_bytes(sr, 32);
+
+	add_master(77, cr1, master);   /* the full handshake */
+	add_master(77, cr2, master);   /* the resumption's CLIENT_RANDOM line */
+	CHECK(tls_keys_count() == 2, "two connections, two entries (not a duplicate)");
+
+	rlen = make_record12(master, cr2, sr, rec, sizeof(rec));
+	CHECK(tls_keys_resolve_tls12(77, cr2, sr, TLS_AES_128_GCM_SHA256, TLS_VERSION_1_2,
+				     0, 0, rec, rlen, 0, &ctx, NULL, NULL) == 0,
+	      "the resumed connection resolves by its own client random");
+
+	/* no CLIENT_RANDOM line for this one: the session's master still opens it */
+	rlen = make_record12(master, cr3, sr, rec, sizeof(rec));
+	CHECK(tls_keys_resolve_tls12(77, cr3, sr, TLS_AES_128_GCM_SHA256, TLS_VERSION_1_2,
+				     0, 0, rec, rlen, 0, &ctx, NULL, NULL) == 0,
+	      "an unannounced resumption resolves with a master the process already has");
+	CHECK(tls_keys_resolve_tls12(78, cr3, sr, TLS_AES_128_GCM_SHA256, TLS_VERSION_1_2,
+				     0, 0, rec, rlen, 0, &ctx, NULL, NULL) == 1,
+	      "never with another process's master");
+}
+
 int main(void)
 {
 	test_keylog_exact();
@@ -248,6 +307,7 @@ int main(void)
 	test_dedup();
 	test_late_key();
 	test_sibling();
+	test_tls12_resumption();
 	printf("\n%s (%d failure%s)\n", g_fail ? "FAILED" : "PASSED",
 	       g_fail, g_fail == 1 ? "" : "s");
 	return g_fail ? 1 : 0;

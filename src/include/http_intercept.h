@@ -115,6 +115,16 @@ int http_intercept_needs_raw_redirect(void);
 int http_intercept_start(struct eptracer_bpf *skel, const char *upstream,
 			 int listen_port, const char *port_spec);
 
+/*
+ * Closes the target's TCP connections opened before the redirect, each once
+ * idle, so that the app dials again through it and no request is sent twice
+ * (include/conn_reset.h). Returns right away: the connections are listed here,
+ * closed by a background thread that http_intercept_stop() joins. Call once
+ * http_intercept_start() succeeded. uid >= 0 for --package/--uid, otherwise
+ * pid (-P) and, with -F, the traced_tgids_map fd (-1 when not following).
+ */
+void http_intercept_reset_connections(int uid, pid_t pid, int tgids_fd);
+
 /* Blocks until the interceptor stops. Used when interception is the only
  * thing ePtracer was asked for and there is no tracer thread to wait on. */
 void http_intercept_join(void);

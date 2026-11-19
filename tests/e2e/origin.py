@@ -5,13 +5,17 @@ Test origin for the e2e suite: one cleartext HTTP/1.1 listener and one HTTPS
 
 Every request is logged as "REQ <method> <path>" to --log, and answered with a
 small body echoing the path plus an `x-token: SERVER_TOKEN` header, which the
-splice scenario has the proxy rewrite.
+splice scenario has the proxy rewrite. A path starting with /slow- is answered
+after SLOW_SECONDS, to keep a request in flight.
 """
 import argparse
 import http.server
 import ssl
 import sys
 import threading
+import time
+
+SLOW_SECONDS = 6
 
 
 def handler_for(log):
@@ -24,6 +28,8 @@ def handler_for(log):
                 self.rfile.read(n)
             with open(log, "a") as f:
                 f.write(f"REQ {self.command} {self.path}\n")
+            if self.path.startswith("/slow-"):
+                time.sleep(SLOW_SECONDS)
             body = f"hello from the origin, {self.path}\n".encode()
             self.send_response(200)
             self.send_header("content-type", "text/plain")

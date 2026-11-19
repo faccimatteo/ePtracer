@@ -320,6 +320,77 @@ if want intercept-raw; then
 	fi
 fi
 
+# ---------------------------------------------------- -I, pre-existing connection
+# A keep-alive connection opened before ePtracer starts never goes through the
+# redirect: -I closes it (SOCK_DESTROY), and the client's next request, made on
+# a fresh connection as any HTTP client does after a reset, reaches the proxy
+if want intercept-reset; then
+	if [ -z "$IP" ]; then
+		result intercept-reset SKIP "no non-loopback IPv4 address"
+	else
+		R="$OUT/intercept-reset"; mkdir -p "$R"
+		proxy_start proxy-mitm
+		# One keep-alive connection, opened before ePtracer: a first request
+		# answered, then a slow one still in flight while ePtracer starts. The
+		# connection must not be closed under it (the client would retry it,
+		# and the origin would see it twice); once idle it must be, and the
+		# next request must reach the proxy.
+		python3 -c "
+import http.client, os, ssl, time
+ctx = ssl.create_default_context(); ctx.check_hostname = False; ctx.verify_mode = ssl.CERT_NONE
+def conn(): return http.client.HTTPSConnection('$ORIGIN_IP', $PORT_HTTPS, context=ctx, timeout=30)
+c = conn()
+c.request('GET', '/ep-pre-1', headers={'Host': '$AUTH'}); c.getresponse().read()
+c.request('GET', '/slow-ep-inflight', headers={'Host': '$AUTH'})
+open('$R/ready', 'w').close()
+body = c.getresponse().read()
+print('slow answered', len(body))
+for _ in range(600):
+    if os.path.exists('$R/go'): break
+    time.sleep(0.1)
+try:
+    c.request('GET', '/ep-pre-2', headers={'Host': '$AUTH'}); c.getresponse().read()
+    print('same connection')
+except Exception as e:
+    print('reconnect after', type(e).__name__)
+    c = conn(); c.request('GET', '/ep-pre-2', headers={'Host': '$AUTH'}); c.getresponse().read()
+" > "$R/app.out" 2> "$R/app.err" & cpid=$!
+		for _ in $(seq 1 50); do [ -f "$R/ready" ] && break; sleep 0.1; done
+		"$EPTRACER" -P "$cpid" -I 127.0.0.1:$PORT_PROXY --intercept-port $PORT_LISTEN \
+			--intercept-ports $PORT_HTTPS -v > "$R/eptracer.log" 2>&1 & epid=$!
+		# slow answer (6 s) + required silence (3 s) + margin
+		for _ in $(seq 1 120); do
+			grep -qE 'Closed [0-9]+ connection|left open|CONFIG_INET_DIAG_DESTROY' "$R/eptracer.log" && break
+			sleep 0.25
+		done
+		touch "$R/go"
+		wait "$cpid"; APP_RC=$?
+		kill -INT "$epid" 2>/dev/null
+		for _ in $(seq 1 40); do kill -0 "$epid" 2>/dev/null || break; sleep 0.25; done
+		kill -KILL "$epid" 2>/dev/null; wait "$epid" 2>/dev/null
+		proxy_stop
+		SLOW_SEEN=$(grep -c 'REQ GET /slow-ep-inflight' "$OUT/origin.log")
+		PRE2_SEEN=$(grep -c 'REQ GET /ep-pre-2' "$OUT/origin.log")
+		if grep -q 'CONFIG_INET_DIAG_DESTROY' "$R/eptracer.log"; then
+			result intercept-reset SKIP "kernel cannot destroy sockets (no CONFIG_INET_DIAG_DESTROY)"
+		elif [ "$APP_RC" != 0 ]; then
+			result intercept-reset FAIL "client exit code $APP_RC: $(head -c 200 "$R/app.err")"
+		elif ! grep -q 'slow answered' "$R/app.out"; then
+			result intercept-reset FAIL "the request in flight did not get its answer"
+		elif [ "$SLOW_SEEN" != 1 ]; then
+			result intercept-reset FAIL "the origin saw the in-flight request $SLOW_SEEN times"
+		elif ! grep -q 'Closed 1 connection' "$R/eptracer.log"; then
+			result intercept-reset FAIL "the pre-existing connection was not closed once idle"
+		elif ! grep -q 'request GET /ep-pre-2' "$OUT/proxy-mitm.log"; then
+			result intercept-reset FAIL "the proxy never saw the request made after the reset"
+		elif [ "$PRE2_SEEN" != 1 ]; then
+			result intercept-reset FAIL "the origin saw the request after the reset $PRE2_SEEN times"
+		else
+			result intercept-reset PASS "in-flight request untouched and sent once, idle connection closed, client reconnected through the proxy"
+		fi
+	fi
+fi
+
 # ---------------------------------------------------------------- -I splice
 if want splice; then
 	if [ -z "$IP" ]; then
