@@ -1,0 +1,179 @@
+# Phase 1: a machine interface for ePtracer (`--json`)
+
+Status: plan, not implemented. Branch: `desktop-app`.
+
+## Why
+
+The desktop app (phase 2) needs to drive ePtracer and show what it sees: syscalls, stack
+traces, HTTP messages and what happened to each request on its way through the proxy.
+Today all of that is human text on stdout: `eptracer{pid=...}` lines, a framed stack
+dump, HTTP banners, and `[bridge]` log lines. Parsing that text would tie the GUI to
+wording that changes with every fix.
+
+Phase 1 gives the existing C binary a **stable, structured event stream**. It changes
+nothing in the tracers or the BPF side, and it is useful without the GUI too: scripts, CI
+and other tools can consume it.
+
+## Non-goals
+
+- No rewrite and no new tracing feature. The same events, in a parseable form.
+- No GUI, no daemon, no network listener. The app reaches the binary through
+  `adb exec-out` / `ssh` and reads its stdout.
+- No change to the text output, which stays the default.
+
+## Interface
+
+```
+eptracer -a com.example.app -S -s -I --json
+```
+
+- **`--json`**: stdout carries **NDJSON**, one event per line and nothing else. Human logs
+  go to stderr (or `-f FILE`), and they are also emitted as `log` events.
+- **stdin EOF stops the tracer**, like SIGINT, but only in `--json` mode. When the app
+  closes the adb or ssh session, the tracer cleans up (BPF programs, cgroup attachments,
+  listeners) instead of staying behind, which today means a manual `kill -INT`.
+- **`--json-body-max N`** (default 1 MiB): an HTTP body is cut at N bytes and the event
+  carries `"truncated": true`. `-D DIR` still writes full raw messages.
+
+### Envelope
+
+Every event has:
+
+| field  | type   | meaning |
+| ---    | ---    | --- |
+| `v`    | int    | schema version, `1`. Changes within a version only add fields |
+| `seq`  | int    | per-run counter, strictly increasing in stdout order |
+| `ts`   | int    | wall clock, ns since the Unix epoch, of when the event *happened* (kernel timestamp + boot offset, as the HTTP path already does), not when it was printed |
+| `type` | string | one of the types below |
+
+### Event types
+
+**`session.start`**: once, first line.
+`version`, `arch`, `kernel`, `target` (`{"program"|"pid"|"package"|"uid": ...}`, plus the
+resolved `uid`), `modes` (`["syscall","stack","http","intercept"]`), `intercept`
+(`{"proxy":"127.0.0.1:8080","tls_mode":"splice","bridge_port":8082}`), `tracer_pid`.
+
+**`session.stop`**: once, last line. `reason` (`signal`, `stdin`, `target_exited`,
+`error`), `counters` (events by type, lost ring-buffer events).
+
+**`syscall`**: `pid`, `name`, `args` as an object with typed values (`fd` int, `filename`
+string, `addr` as a `"0x..."` string, `flags` int), plus `raw`, the six raw arguments. It
+covers the same set of syscalls `-S` traces today.
+
+**`stack`**: `pid`, `cpu`, `kernel` and `user`, both lists of frames
+`{"addr":"0x...","sym":"name","off":"0x..","file":"...","line":N,"inlined":[...]}`.
+Unresolved frames keep only `addr`.
+
+**`http.message`**: one per reassembled HTTP/1.x or HTTP/2 message, from `-H`.
+
+| field | meaning |
+| --- | --- |
+| `id` | message number, the `#N` of the text output |
+| `conn` | connection id: stable for every message of one connection |
+| `kind` | `request` / `response` |
+| `reply_to` | for a response, the `id` of its request (a link by id, not by text) |
+| `proto` | `http/1.1`, `http/2` |
+| `source` | `tls` / `cleartext` |
+| `pid`, `tid`, `comm` | who sent or received it |
+| `peer` | `{"ip":"...","port":N}`, the destination the app asked for |
+| `method`, `url` / `status`, `reason` | start line, split |
+| `headers` | `[[name, value], ...]`, order and duplicates kept |
+| `body` | base64, decoded as `-H` decodes it (`--raw`: as exchanged) |
+| `body_len`, `truncated`, `complete`, `decoded` | flags |
+
+**`http.data`**: chunks of traffic that is not HTTP (WebSocket, other protocols), the
+same thing `--http-chunks` shows: `conn`, `direction`, `data` (base64).
+
+**`intercept.flow`**: one per connection redirected by `-I`. `flow` (the bridge number,
+e.g. `5`), `host`, `port`, `proto` (`http/1.1`/`http/2`/`opaque`), `pid`, `comm`,
+`state` (`open`, `closed`, `error`), `error`.
+
+**`intercept.request`**: what happened to an app request on its way through the proxy,
+the structured form of today's `[bridge]` lines. `id` (`"5.3"`), `flow`, `method`, `url`,
+`state`:
+
+- `queued`: handed to the proxy;
+- `delivered`: the proxy's response reached the app, with `bytes`;
+- `refused`: with `code` (`409` duplicate, `410` abandoned) and `reason`;
+- `revived`: an abandoned copy reused for a re-request;
+- `direct`: a request from Repeater/Intruder sent on ePtracer's own connection;
+- `not_delivered`: with `reason`.
+
+**`log`**: every `log_*` line, with `level`, `msg`, `file`, `line`. Nothing that reaches
+the text output is lost in JSON mode.
+
+### Example
+
+```json
+{"v":1,"seq":1,"ts":1795113671187011000,"type":"session.start","version":"0.9.0","arch":"aarch64","kernel":"5.10.198-android13","target":{"package":"com.example.bank.test","uid":10379},"modes":["syscall","intercept"],"intercept":{"proxy":"127.0.0.1:8080","tls_mode":"splice","bridge_port":8082},"tracer_pid":15778}
+{"v":1,"seq":2,"ts":1795113671194934000,"type":"syscall","pid":15978,"name":"openat","args":{"dfd":-100,"filename":"/system/bin","flags":2621440,"mode":0},"raw":["0xffffff9c","0x7b46231810","0x280000","0x0","0x0","0x0"]}
+{"v":1,"seq":3,"ts":1795113765412000000,"type":"intercept.request","id":"5.3","flow":5,"method":"POST","url":"https://api.example.com/services/rest/login/prelogin/session/start","state":"queued"}
+{"v":1,"seq":4,"ts":1795113766020000000,"type":"intercept.request","id":"5.3","flow":5,"state":"delivered","bytes":777}
+```
+
+## Implementation
+
+All in C, inside the current binary, with no new dependency (the build stays static musl).
+
+1. **`src/tracers/json_out.c`**, about 300 lines: a minimal writer. It handles string
+   escaping (invalid UTF-8 written as `\u00XX` escapes), base64, ints, hex addresses and
+   arrays. It writes each line in one `write(2)` under a mutex, because the syscall,
+   stack, HTTP and bridge threads all emit events. It also owns `seq` and the clock
+   offset.
+2. **Output switch**: a global `output_json`. Every place that prints today checks it:
+   - `syscall_event_handler` (`tracers/syscall.c`): the `switch` already knows every
+     argument's type, so each case fills a field list instead of an `snprintf`;
+   - `stack_event_handler` / `print_frame` (`tracers/stacktrace.c`): collect the frames,
+     then emit one event;
+   - `print_message_banner` and the body writers (`tracers/http_message.c`,
+     `tracers/http2_message.c`): the stream metadata is already there;
+     `conn_state->request_line` turns into a request id;
+   - `bridge_log` (`tracers/splice_bridge.c`, 47 call sites): the state changes listed
+     above become `bridge_event(...)` calls; everything else stays a `log` event.
+3. **Logs**: a `log.c` callback (`log_add_callback`) turns each log line into a `log`
+   event. In JSON mode the console handler moves to stderr.
+4. **stdout hygiene**: the stray `printf`s (`PID_to_trace:`, `[+] Bye!`, `Logging
+   ePtracer into`) become logs. A test checks that every stdout line parses as JSON.
+5. **stdin EOF**: a thread reading stdin sets `stop_requested` on EOF, the same path
+   SIGINT takes.
+6. **Timestamps**: syscall and stack events carry a kernel timestamp (`bpf_ktime_get_boot_ns`)
+   converted with the existing HTTP clock offset, rather than `clock_gettime` at
+   receive time as the syscall path does now. This is the only BPF-side change: one field
+   added to two event structs.
+
+## Tests
+
+- **Unit** (`bench/run_unit.sh`): the writer's escaping, base64 and invalid UTF-8 handling.
+- **Linux e2e** (`tests/e2e/run.sh`): the existing scenarios run once more with `--json`.
+  Every line must parse, `seq` must increase, and the expected events must be there
+  (`syscall` openat of `/proc/self/status`, `http.message` for `/ep-clear`, a request and
+  response pair linked by `reply_to`, `intercept.request` going from `queued` to `delivered`
+  in the splice scenario).
+- **Android emulator** (`tests/android/run.sh`): the package and splice scenarios with
+  `--json`, the same checks. This also adds `-S`/`-s` to Android CI, which today does not
+  cover them.
+- **Schema**: `docs/design/events.schema.json`, checked by the e2e with a small Python
+  validator (stdlib only).
+
+## Steps and estimate
+
+| # | Step | Estimate |
+| --- | --- | --- |
+| 1 | `json_out.c`, `--json`, `session.*`, `log` events, stdout hygiene, stdin EOF | 2–3 days |
+| 2 | `syscall` and `stack` events, kernel timestamps | 2 days |
+| 3 | `http.message` / `http.data` (HTTP/1 and HTTP/2, `reply_to`, body cap) | 3–4 days |
+| 4 | `intercept.flow` / `intercept.request` from the bridge | 2–3 days |
+| 5 | Schema, unit tests, e2e on Linux and Android, docs | 2–3 days |
+
+About **2–3 weeks** in all. Each step is usable on its own and can be merged separately.
+
+## Open questions
+
+- HTTP bodies: decoded only (the default), or decoded and raw both, at double the size?
+  Proposal: decoded, and raw only with `--raw`, as in the text output.
+- Should events cover the target's lifecycle (`process.start` / `process.exit`) for the
+  GUI's process list? The BPF side already has `sched_process_fork`, `sched_process_exec` and
+  `sched_process_exit` programs (they keep the PID filter up to date); their events would
+  only have to reach userspace. Proposal: yes, in step 2.
+- A control channel beyond stdin EOF (pausing a mode, changing the proxy at run time)?
+  Proposal: not in phase 1. Restarting the binary is cheap, and the app can do it.
