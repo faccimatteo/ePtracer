@@ -448,6 +448,16 @@ static int intercept_listen()
 		return -1;
 	}
 
+	/* port 0: the kernel picked one, which the redirect has to know */
+	socklen_t alen = sizeof(addr);
+	if (getsockname(fd, (struct sockaddr *)&addr, &alen) < 0) {
+		log_error("[!] Cannot read the interception listener's port: %s", strerror(errno));
+		close(fd);
+		return -1;
+	}
+	intercept_listen_port = ntohs(addr.sin_port);
+	log_debug("[+] Interception listener on port %d", intercept_listen_port);
+
 	intercept_listen_fd = fd;
 	return 0;
 }

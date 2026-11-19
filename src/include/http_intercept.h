@@ -56,8 +56,9 @@
  * connection the application really made to localhost can never be mistaken
  * for a redirected one. */
 #define INTERCEPT_SLOT_BASE   2
-/* Loopback port the interceptor listens on */
-#define INTERCEPT_DEFAULT_PORT 8081
+/* Loopback port the interceptor listens on: 0, any free one (the redirect
+ * learns it from the listener) */
+#define INTERCEPT_DEFAULT_PORT 0
 /* Proxy the intercepted connections are tunnelled to */
 #define INTERCEPT_DEFAULT_UPSTREAM_HOST "127.0.0.1"
 #define INTERCEPT_DEFAULT_UPSTREAM_PORT 8080

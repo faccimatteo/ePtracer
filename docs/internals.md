@@ -7,7 +7,7 @@ what the tool does and how to use it, see the [README](../README.md).
 - [Kernel requirements, in detail](#kernel-requirements-in-detail)
 - [HTTP decoding](#http-decoding)
 - [Interception (`-I`)](#interception--i)
-- [Splice (`--tls-mode splice`)](#splice---tls-mode-splice)
+- [Splice (the `-I` default)](#splice-the--i-default)
 - [Android](#android)
 
 ## Architecture
@@ -64,9 +64,9 @@ Peer addresses are resolved without reading a single kernel structure: `connect(
 
 A socket is remembered as HTTP the first time a start line shows up on it, so continuation chunks are captured too. Sockets that never show one are left alone, which is what keeps TLS ciphertext (written on the very descriptors the uprobes already cover) out of the output.
 
-**Message reassembly** — the probes deliver whatever the process handed to the TLS library, in chunks of at most 4 KiB: one request can span several events and a keep-alive connection carries several messages in a row. `tracers/http_message.c` buffers those chunks per connection and per direction and applies the HTTP/1.x framing rules — `Content-Length`, chunked transfer encoding, bodies delimited by the end of the connection, bodyless responses to `HEAD`, `204` and `304` — to find where each message ends, then prints the message **byte for byte**: same CRLF line endings, same chunk markers, same compressed bytes, nothing escaped and nothing inserted. What you read is a raw HTTP message, and it can be saved, diffed or replayed as is.
+**Message reassembly** — the probes deliver whatever the process handed to the TLS library, in chunks of at most 4 KiB: one request can span several events and a keep-alive connection carries several messages in a row. `tracers/http_message.c` buffers those chunks per connection and per direction and applies the HTTP/1.x framing rules — `Content-Length`, chunked transfer encoding, bodies delimited by the end of the connection, bodyless responses to `HEAD`, `204` and `304` — to find where each message ends. With `--raw` the message is then printed **byte for byte**: same CRLF line endings, same chunk markers, same compressed bytes, nothing escaped and nothing inserted. What you read is a raw HTTP message, and it can be saved, diffed or replayed as is.
 
-`--http-decode` asks for the body to be unchunked and inflated instead. Doing that while leaving `Transfer-Encoding: chunked`, `Content-Encoding: gzip` and the old `Content-Length` in place would produce a message whose headers contradict its body, so those fields are dropped and `Content-Length` is restated: the result is still a valid HTTP message, which is exactly what a proxy hands to its client after unpacking.
+By default the body is unchunked and inflated instead. Doing that while leaving `Transfer-Encoding: chunked`, `Content-Encoding: gzip` and the old `Content-Length` in place would produce a message whose headers contradict its body, so those fields are dropped and `Content-Length` is restated: the result is still a valid HTTP message, which is exactly what a proxy hands to its client after unpacking.
 
 **In-path interception** — `--intercept` puts the proxy genuinely on the wire: a `cgroup/connect4` program rewrites the destination of every TCP connection the traced process opens, so the connection is delivered to a listener ePtracer owns, which tunnels it to the proxy. Everything the proxy does to a request — stalling it in Intercept, editing it, dropping it — is felt by the application.
 
@@ -77,7 +77,7 @@ For an HTTPS connection the proxy terminates TLS and presents a certificate sign
   ────────────      ──────────────────────────    ────────────────    ────────────
    connect(1.2.3.4:443)
         │
-        └──▶ cgroup/connect4 ── rewrite ──▶ 127.0.0.7:8081 ──▶ accept()
+        └──▶ cgroup/connect4 ── rewrite ──▶ 127.0.0.7:<port> ──▶ accept()
                     │                                              │
                     └─ orig_dst_map[5] = 1.2.3.4:443               │  SNI: api.example.com
                                                                    └──▶ CONNECT api.example.com:443
@@ -138,9 +138,9 @@ cgroup hook is taken (a kernel in lockdown would refuse them).
 
 ## HTTP decoding
 
-Every line ends with a real CRLF, the chunk sizes are the ones the server sent and the body is the compressed payload: piping that into a file gives a message another tool will parse.
+With `--raw` every line ends with a real CRLF, the chunk sizes are the ones the server sent and the body is the compressed payload: piping that into a file gives a message another tool will parse.
 
-With `-d/--http-decode` the same response becomes readable while staying a valid message — the encodings that no longer apply are gone and the length is restated:
+By default (`-d/--http-decode` is kept as a no-op for older command lines) the same response is readable while staying a valid message — the encodings that no longer apply are gone and the length is restated:
 
 ```
 HTTP/1.1 200 OK
@@ -191,7 +191,7 @@ Following the processes in kernel space is not enough for TLS, because a uprobe 
 - A Go binary stripped of its symbol table cannot be hooked: the probes are placed by name, and `crypto/tls.(*Conn).Read` has to be findable. Recovering it from `.gopclntab` is possible and not implemented.
 - Go binaries built before 1.17 passed arguments on the stack rather than in registers; ePtracer reads the toolchain stamp out of `.go.buildinfo` and declines rather than capturing nonsense.
 - Libraries embedding a stripped, statically linked BoringSSL (Flutter, some Cronet builds) export no `SSL_read`/`SSL_write` symbol to hook: they need pattern based offset resolution, which is not implemented yet.
-- `--http-decode` only knows `gzip` and `deflate`; `br` and `zstd` bodies are left exactly as they arrived.
+- Body decoding only knows `gzip` and `deflate`; `br` and `zstd` bodies are left exactly as they arrived.
 - An HTTP/2 message printed by ePtracer is a rendering, not a capture: that protocol has no textual form on the wire. Header names keep the lowercase form HTTP/2 mandates.
 - Attaching to a connection already in flight means the start line, or the HPACK dynamic table built before attaching, has been missed: those connections go to the chunk view rather than being reassembled.
 - HTTP/2 server push and trailers are decoded but shown merged into the message they belong to.
@@ -235,10 +235,10 @@ the machine and the temporary bundle is removed on exit.
 
 ```sh
 # spawn, intercept and trust Burp's CA automatically — no update-ca-certificates
-sudo ./eptracer -p "curl https://example.com" -I 8080 -H
+sudo ./eptracer -p "curl https://example.com" -I 8080 --tls-mode mitm -H
 
 # supply the CA yourself when the proxy is not Burp or mitmproxy
-sudo ./eptracer -p "curl https://example.com" -I 8080 --proxy-ca ./proxy-ca.pem
+sudo ./eptracer -p "curl https://example.com" -I 8080 --tls-mode mitm --proxy-ca ./proxy-ca.pem
 ```
 
 An **attached** process (`-P`) cannot be handed a new environment, so it must already trust the
@@ -281,13 +281,13 @@ no proxy CA, so detection still reports the mechanism but nothing is imported.
 
 ```sh
 # Thunderbird through Burp: the proxy CA lands in the profile's cert9.db by itself
-sudo ./eptracer -P $(pgrep -o thunderbird) -I 8080 -H -o -F
+sudo ./eptracer -P $(pgrep -o thunderbird) -I 8080 --tls-mode mitm -H -o -F
 ```
 
-**The three modes are complementary.** `-H` reads, `-I` (mitm) intercepts at the price of a real
-man in the middle, and `-I --tls-mode splice` intercepts without one.
+**The three modes are complementary.** `-H` reads, `-I` (splice, the default) intercepts without
+a man in the middle, and `-I --tls-mode mitm` intercepts with a real one.
 
-|                           | `-H/--show-http`                     | `-I` (mitm, default)                    | `-I --tls-mode splice`                   |
+|                           | `-H/--show-http`                     | `-I --tls-mode mitm`                    | `-I` (splice, default)                   |
 | ------------------------- | ------------------------------------ | --------------------------------------- | ---------------------------------------- |
 | Where it reads            | inside the process, after decryption | on the wire, between app and server     | inside the process, with the app's keys  |
 | Certificate pinning       | irrelevant                           | applies: it is a real man in the middle | irrelevant: the app keeps the real cert  |
@@ -307,10 +307,10 @@ sudo ./eptracer -P $(pidof com.example.app) -H -I 8080
 
 **Known limits**
 
-- The default `-I` is a real MITM. The proxy CA is trusted automatically for a spawned process;
+- `--tls-mode mitm` is a real MITM. The proxy CA is trusted automatically for a spawned process;
   an attached one (`-P`) must already trust it. A pinned connection fails this mode — visibly,
-  with a handshake error, which `-H` will show you from the inside, where it keeps decoding. Use
-  `--tls-mode splice` (above) to intercept a pinned app without a MITM.
+  with a handshake error, which `-H` will show you from the inside, where it keeps decoding. The
+  default, splice (below), intercepts a pinned app without a MITM.
 - IPv6 is redirected through a v4 mapped loopback address, because the slot encoding needs the
   sixteen million addresses of `127.0.0.0/8` and IPv6 offers a single loopback address. A socket
   the application pinned with `IPV6_V6ONLY` therefore cannot be intercepted, and its connection
@@ -351,18 +351,18 @@ sudo ./eptracer -P $(pidof com.example.app) -H -I 8080
 - The listener is bound to every address rather than to `127.0.0.1`, since each connection is
   redirected to a *different* loopback address and a socket can only be bound to one of them.
   Connections reaching it from outside the loopback are refused right after `accept(2)`, but the
-  port is open: do not run this on a machine whose `--intercept-port` is reachable from a
+  port is open: do not run this on a machine whose listener port (a free one, or `--intercept-port`) is reachable from a
   network you do not trust.
-- `connect(2)` for UDP is left alone by the default MITM mode, so QUIC and DNS keep flowing
-  directly and an application negotiating HTTP/3 is not intercepted. `--tls-mode splice` instead
+- `connect(2)` for UDP is left alone by `--tls-mode mitm`, so QUIC and DNS keep flowing
+  directly and an application negotiating HTTP/3 is not intercepted. Splice instead
   refuses the target's UDP/443 so it falls back to HTTP/2 over TCP (disable with `--no-block-quic`).
 - The redirect is attached to the cgroup v2 root, so the machine needs a unified hierarchy
   mounted at `/sys/fs/cgroup` (any modern distribution, and Android).
 
-## Splice (`--tls-mode splice`)
+## Splice (the `-I` default)
 
-The default `-I` is a real man in the middle, so a pinned app refuses it. `--tls-mode splice`
-keeps Burp in the path *and* works through pinning, because it never presents a certificate to
+`--tls-mode mitm` is a real man in the middle, so a pinned app refuses it. Splice, the `-I`
+default, keeps Burp in the path *and* works through pinning, because it never presents a certificate to
 the app at all. The app completes its TLS handshake with the **real server** — the redirect only
 moves the TCP connection, the handshake bytes pass untouched — so the server's genuine
 certificate is what the app validates, and pinning, Certificate Transparency and mTLS are all
@@ -373,10 +373,10 @@ session. **No CA is installed anywhere.**
 
 ```sh
 # curl pins its key, and you still edit its requests in Burp
-sudo ./eptracer -p "curl --pinnedpubkey sha256//… https://example.com" -I 127.0.0.1:8080 --tls-mode splice
+sudo ./eptracer -p "curl --pinnedpubkey sha256//… https://example.com" -I
 
-# an attached process works too — no CA to trust, unlike plain -I
-sudo ./eptracer -P $(pidof com.example.app) -I 127.0.0.1:8080 --tls-mode splice -v
+# an attached process works too — no CA to trust, unlike mitm
+sudo ./eptracer -P $(pidof com.example.app) -I -v
 ```
 
 The proxy has to use ePtracer as its **upstream proxy** so the request it releases comes back to
@@ -468,7 +468,7 @@ is configured on the app.
 - **`--splice-strict`** closes a connection rather than relay anything the proxy could not see (no
   key yet, TLS 1.2, non-HTTP); off, such traffic passes through untouched and uninspected.
 
-`-H` and `--tls-mode splice` are complementary on a hardened target: the uprobes keep decoding the
+`-H` and splice are complementary on a hardened target: the uprobes keep decoding the
 plaintext in the terminal even when a request is stalled in the proxy.
 
 ## Android
@@ -494,11 +494,11 @@ adb reverse tcp:8080 tcp:8080
 adb forward tcp:8082 tcp:8082     # splice: the proxy's upstream reaches the device bridge
 
 # on the device, as root — pinning-proof interception, the app keeps the real certificate
-./eptracer --package com.example.app -I 127.0.0.1:8080 --tls-mode splice -v
+./eptracer -a com.example.app -I
 ```
 
-`--tls-mode splice` is the one to use on Android: an app started by the system cannot be handed a
-proxy CA, and most apps pin anyway, so plain `-I` (a real MITM) would fail the handshake — but
+Splice is what makes this work on Android: an app started by the system cannot be handed a
+proxy CA, and most apps pin anyway, so `--tls-mode mitm` (a real MITM) would fail the handshake — but
 splice never presents a certificate and decrypts with the app's own keys. Point the proxy's
 upstream at `127.0.0.1:8082` (reachable via the `adb forward` above) and use the app normally.
 

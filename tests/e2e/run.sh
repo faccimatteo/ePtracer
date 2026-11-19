@@ -280,7 +280,7 @@ if want intercept; then
 		# no -k: the proxy CA is trusted only because ePtracer exports it to
 		# the spawned process
 		ep_run intercept "curl -sS --http1.1 --resolve $AUTH:$PORT_HTTPS:$ORIGIN_IP https://$AUTH:$PORT_HTTPS/ep-mitm" \
-			-I 127.0.0.1:$PORT_PROXY --proxy-ca "$OUT/proxy-ca.crt" \
+			-I 127.0.0.1:$PORT_PROXY --tls-mode mitm --proxy-ca "$OUT/proxy-ca.crt" \
 			--intercept-port $PORT_LISTEN --intercept-ports $PORT_HTTPS -F
 		proxy_stop
 		if [ "$APP_RC" != 0 ]; then
@@ -305,7 +305,7 @@ if want intercept-raw; then
 		proxy_start proxy-mitm
 		EPTRACER_FORCE_RAW_REDIRECT=1 ep_run intercept-raw \
 			"curl -sS --http1.1 --resolve $AUTH:$PORT_HTTPS:$ORIGIN_IP https://$AUTH:$PORT_HTTPS/ep-raw" \
-			-I 127.0.0.1:$PORT_PROXY --proxy-ca "$OUT/proxy-ca.crt" \
+			-I 127.0.0.1:$PORT_PROXY --tls-mode mitm --proxy-ca "$OUT/proxy-ca.crt" \
 			--intercept-port $PORT_LISTEN --intercept-ports $PORT_HTTPS -F
 		proxy_stop
 		if [ "$APP_RC" != 0 ]; then
@@ -356,7 +356,7 @@ except Exception as e:
     c = conn(); c.request('GET', '/ep-pre-2', headers={'Host': '$AUTH'}); c.getresponse().read()
 " > "$R/app.out" 2> "$R/app.err" & cpid=$!
 		for _ in $(seq 1 50); do [ -f "$R/ready" ] && break; sleep 0.1; done
-		"$EPTRACER" -P "$cpid" -I 127.0.0.1:$PORT_PROXY --intercept-port $PORT_LISTEN \
+		"$EPTRACER" -P "$cpid" -I 127.0.0.1:$PORT_PROXY --tls-mode mitm --intercept-port $PORT_LISTEN \
 			--intercept-ports $PORT_HTTPS -v > "$R/eptracer.log" 2>&1 & epid=$!
 		# slow answer (6 s) + required silence (3 s) + margin
 		for _ in $(seq 1 120); do

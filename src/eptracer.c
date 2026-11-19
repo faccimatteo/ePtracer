@@ -818,10 +818,11 @@ int main(int argc, char **argv)
 	args.tls_only = false;
 	args.http_only = false;
 	args.http_decode = false;
+	args.http_raw = false;
 	args.http_chunks = false;
 	args.http_dump_dir = "";
 	args.intercept = "";
-	args.intercept_port = INTERCEPT_DEFAULT_PORT;
+	args.intercept_port = 0;      /* a free port */
 	args.intercept_ports = "";
 	args.proxy_ca = "";
 	args.tls_mode = "";
@@ -883,10 +884,18 @@ int main(int argc, char **argv)
 	if (args.check)
 		return run_preflight(args.verbose);
 
-	int splice = args.tls_mode && strcasecmp(args.tls_mode, "splice") == 0;
-	if (args.tls_mode && *args.tls_mode && !splice && strcasecmp(args.tls_mode, "mitm") != 0) {
-		log_error("[!] --tls-mode is 'mitm' or 'splice', not '%s'", args.tls_mode);
-		return 1;
+	/* -I splices TLS unless --tls-mode mitm says otherwise; 'direct' relays to
+	 * the real servers, with no proxy to hand the traffic to */
+	int intercepting = args.intercept && *args.intercept;
+	int splice = 0;
+	if (args.tls_mode && *args.tls_mode) {
+		splice = strcasecmp(args.tls_mode, "splice") == 0;
+		if (!splice && strcasecmp(args.tls_mode, "mitm") != 0) {
+			log_error("[!] --tls-mode is 'mitm' or 'splice', not '%s'", args.tls_mode);
+			return 1;
+		}
+	} else {
+		splice = intercepting && strcasecmp(args.intercept, INTERCEPT_UPSTREAM_DIRECT) != 0;
 	}
 	if (splice && (!args.intercept || strlen(args.intercept) == 0)) {
 		log_error("[!] --tls-mode splice needs -I/--intercept HOST:PORT (the proxy)");
@@ -1033,7 +1042,7 @@ int main(int argc, char **argv)
 		http_thread_arguments.tls_only = args.tls_only;
 		http_thread_arguments.http_only = args.http_only;
 		http_thread_arguments.chunk_view = args.http_chunks;
-		http_thread_arguments.decode_bodies = args.http_decode;
+		http_thread_arguments.decode_bodies = !args.http_raw;
 		http_thread_arguments.dump_dir = args.http_dump_dir;
 
 		/* Creating thread that will handle communication with HTTP tracer BPF programs */

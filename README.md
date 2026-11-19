@@ -15,7 +15,7 @@ One static binary per architecture, root only, nothing to install on the target.
   - [Syscalls and stack traces](#syscalls-and-stack-traces)
   - [Reading HTTP/HTTPS traffic (`-H`)](#reading-httphttps-traffic--h)
   - [Intercepting through a proxy (`-I`)](#intercepting-through-a-proxy--i)
-  - [Intercepting pinned apps (`--tls-mode splice`)](#intercepting-pinned-apps---tls-mode-splice)
+  - [Proxy with its own certificate (`--tls-mode mitm`)](#proxy-with-its-own-certificate---tls-mode-mitm)
   - [Android apps](#android-apps)
   - [All options](#all-options)
 - [How it works](#how-it-works)
@@ -30,9 +30,8 @@ One static binary per architecture, root only, nothing to install on the target.
 | Syscall tracing | `-S` | Every syscall of the process, with decoded arguments |
 | Stack sampling | `-s` | User and kernel frames, symbolized |
 | HTTP/HTTPS decoding | `-H` | Read inside the process, so certificate pinning does not apply. HTTP/1.x and HTTP/2 messages come out whole, byte for byte |
-| Real interception | `-I` | The proxy can stall, edit and drop requests. No proxy settings or iptables; the proxy CA is trusted automatically for a spawned process |
-| Pinning-proof interception | `-I --tls-mode splice` | The app keeps its real TLS session and ePtracer decrypts it with the app's own keys. No CA anywhere; HTTP/1.1, HTTP/2 and WebSocket supported; each request reaches the server at most once |
-| Android apps by package | `--package` | The whole app, started now or later, including TLS libraries loaded at run time or shipped inside the APK |
+| Real interception | `-I` | The proxy can stall, edit and drop requests. The app keeps its real TLS session (pinning holds) and ePtracer decrypts it with the app's own keys: no CA, no proxy settings, no iptables. HTTP/1.1, HTTP/2 and WebSocket; each request reaches the server at most once |
+| Android apps by package | `-a` | The whole app, started now or later, including TLS libraries loaded at run time or shipped inside the APK |
 | Process trees | `-F` | Follows forked children, like `strace -f` |
 
 TLS stacks covered: **OpenSSL / BoringSSL** (including Android Conscrypt and Cronet), **NSS**,
@@ -85,8 +84,11 @@ Optional: `certutil` (`libnss3-tools`), only for `-I` against NSS apps (Firefox,
 
 ## Usage
 
-Pick the target with **`-p "cmd"`** (spawn), **`-P PID`** (attach), **`--package APP`** or
-**`--uid UID`**, then add what you want to see.
+Pick the target with **`-p "cmd"`** (spawn), **`-P PID`** (attach), **`-a PACKAGE`** (Android
+app) or **`--uid UID`**, then add what you want to see: **`-S`** syscalls, **`-s`** stack traces,
+**`-H`** HTTP printed in the terminal, **`-I`** HTTP through a proxy. They combine freely.
+
+`eptracer -h` lists the common options, `eptracer --help-all` every one.
 
 ### Syscalls and stack traces
 
@@ -103,7 +105,7 @@ This mode is read-only. It works through pinning and needs no proxy.
 ```sh
 sudo ./eptracer -p "curl -s https://example.com" -H   # spawn and decode
 sudo ./eptracer -P 4242 -H -t -o                      # TLS only, HTTP only
-sudo ./eptracer -P 4242 -H -d -D ./captured           # readable bodies + one file per message
+sudo ./eptracer -P 4242 -H -D ./captured              # plus one raw file per message
 sudo ./eptracer -P 4242 -H --ssl-lib /path/libcustomssl.so
 ```
 
@@ -122,48 +124,27 @@ Content-Length: 37
 
 | Option | Effect |
 | --- | --- |
-| *(default)* | Raw messages, byte for byte (CRLF, chunks, compressed bodies), ready to replay |
-| `-d` | Unchunks and inflates bodies (gzip/deflate) and restates the headers |
-| `-D DIR` | One file per message (`0001-request.http`, …) |
+| *(default)* | Bodies unchunked and inflated (gzip/deflate), the headers that describe them restated |
+| `--raw` | Messages byte for byte (CRLF, chunks, compressed bodies), ready to replay |
+| `-D DIR` | One raw file per message (`0001-request.http`, …) |
 | `--http-chunks` | Live chunk view, also for non-HTTP traffic (WebSocket, other protocols) |
 
 ### Intercepting through a proxy (`-I`)
 
 The proxy really is in the path: **Intercept stalls the app, an edit changes what the server
-receives, a drop closes the app's connection.**
+receives, a drop closes the app's connection.** The app completes its handshake with the
+**real server**, so pinning, Certificate Transparency and mTLS all hold: ePtracer decrypts with
+the session keys read inside the process, hands each request to the proxy, and re-encrypts
+what the proxy releases.
 
 ```sh
-sudo ./eptracer -p "curl https://example.com" -I 8080 -H      # Burp on 127.0.0.1:8080, CA auto-trusted
-sudo ./eptracer -P 4242 -I 8080 --intercept-ports 80,443      # only some ports
-sudo ./eptracer -P 4242 -I 8080 --proxy-ca ./proxy-ca.pem     # proxy other than Burp/mitmproxy
+sudo ./eptracer -p "curl https://example.com" -I              # proxy at 127.0.0.1:8080
+sudo ./eptracer -P 4242 -I 9090                               # proxy at 127.0.0.1:9090
+sudo ./eptracer -P 4242 -I 10.0.0.5:8080 --intercept-ports 443
 sudo ./eptracer -P 4242 -I direct                             # no proxy: check the redirect works
 ```
 
-- **CA trust.** For `-p`, ePtracer fetches the CA from the proxy and exports it to the child's
-  trust-store variables. For NSS apps it imports the CA into the app's own `cert9.db`. Nothing
-  is installed machine-wide.
-- **Attached process (`-P`).** The app must already trust the proxy CA, or you use splice.
-- **Existing connections.** With `-P`, `--package` or `--uid`, connections the app opened
-  before ePtracer started are closed (`SOCK_DESTROY`, like `ss -K`), each only once idle, never
-  with a request in flight: no request reaches the server twice. The app reconnects and the new
-  connection goes through the proxy. A busy connection is watched until its first idle moment.
-  `--keep-connections` leaves them all alone.
-- **User.** The spawned process runs as the user behind `sudo`, not as root, so GUI and Electron
-  apps start normally.
-- **Pinning.** A pinned app refuses this mode, because it is a real man in the middle. Use splice.
-
-### Intercepting pinned apps (`--tls-mode splice`)
-
-The app completes its handshake with the **real server**, so pinning, Certificate Transparency
-and mTLS all hold. ePtracer decrypts with the session keys read inside the process, hands each
-request to the proxy, and re-encrypts what the proxy releases.
-
-```sh
-sudo ./eptracer -p "curl --pinnedpubkey sha256//… https://example.com" -I 8080 --tls-mode splice
-sudo ./eptracer -P 4242 -I 8080 --tls-mode splice -v
-```
-
-Set ePtracer as the proxy's **upstream proxy** at `127.0.0.1:8082`:
+Set ePtracer as the proxy's **upstream proxy** at `127.0.0.1:8082` (`--bridge-port` to move it):
 
 - Burp: Settings → Network → Connections → Upstream proxy servers, destination `*`.
 - Caido: Upstream Proxies.
@@ -181,8 +162,30 @@ Behaviour:
   records them (visible, not editable). Bidirectional gRPC streams go to the server directly.
 - **Other protocols over TLS.** Relayed as they are, without the proxy.
 - **QUIC.** UDP/443 is blocked so the app falls back to HTTP/2. `--no-block-quic` lets it through.
+- **Existing connections.** With `-P`, `-a` or `--uid`, connections the app opened before
+  ePtracer started are closed (`SOCK_DESTROY`, like `ss -K`), each only once idle, never with a
+  request in flight: no request reaches the server twice. The app reconnects and the new
+  connection goes through the proxy. A busy connection is watched until its first idle moment.
+  `--keep-connections` leaves them all alone.
 - **`--splice-strict`.** Closes connections the proxy cannot see (no key, TLS 1.2, non-HTTP).
   Without it, they pass through uninspected.
+
+### Proxy with its own certificate (`--tls-mode mitm`)
+
+The classic setup: TLS is tunnelled to the proxy, which presents its own certificate. Pinned
+apps refuse it; it is there for proxies that cannot take an upstream proxy.
+
+```sh
+sudo ./eptracer -p "curl https://example.com" -I --tls-mode mitm -H   # CA auto-trusted
+sudo ./eptracer -P 4242 -I --tls-mode mitm --proxy-ca ./proxy-ca.pem  # proxy other than Burp/mitmproxy
+```
+
+- **CA trust.** For `-p`, ePtracer fetches the CA from the proxy and exports it to the child's
+  trust-store variables. For NSS apps it imports the CA into the app's own `cert9.db`. Nothing
+  is installed machine-wide.
+- **Attached process (`-P`).** The app must already trust the proxy CA.
+- **User.** The spawned process runs as the user behind `sudo`, not as root, so GUI and Electron
+  apps start normally.
 
 ### Android apps
 
@@ -191,58 +194,64 @@ is needed:
 
 ```sh
 # read-only, pinning-proof
-./eptracer --package com.example.app -H
+./eptracer -a com.example.app -H
 
 # through Burp on the workstation
 adb reverse tcp:8080 tcp:8080      # on the host: device 127.0.0.1:8080 → proxy
 adb forward tcp:8082 tcp:8082      # on the host: proxy upstream → device bridge
-./eptracer --package com.example.app -I 127.0.0.1:8080 --tls-mode splice -v
+./eptracer -a com.example.app -I
 ```
 
 Conscrypt (OkHttp, Retrofit, `HttpURLConnection`), Cronet and Flutter are all covered.
-**Splice is the mode to use on Android**: system apps cannot be handed a CA and most apps pin.
+Splice (the `-I` default) is what makes this work on Android: system apps cannot be handed a
+CA and most apps pin.
 Tested against Google Maps (Cronet, HTTP/2, pinned) and Etsy.
 
 ### All options
 
+`eptracer -h`:
+
 ```
-    -h, --help                show this help message and exit
-    -f, --log-file=<str>      log to FILE instead of stdout
+Target (one of)
     -p, --program=<str>       program to spawn and trace
     -P, --pid=<str>           PID to attach to
-    --package=<str>           trace every process of this Android app (uid from packages.list),
-                              started now or later
-    --uid=<int>               trace every process running as this uid
-    -L, --ssl-lib=<str>       comma separated TLS libraries to hook (default: autodetect)
+    -a, --package=<str>       Android app: every process of the package, started now or later
+    --uid=<int>               every process running as this uid
     -F, --follow-forks        trace the child processes of the target too
-    -s, --show-stacktrace     trace process stack frames
-    -S, --show-syscall        trace process syscalls
-    -H, --show-http           decode process HTTP traffic (TLS and cleartext)
-    -t, --tls-only            capture TLS traffic only, ignore cleartext sockets
-    -o, --http-only           drop captured payloads that do not look like HTTP
-    -d, --http-decode         unchunk and decompress message bodies, restating the headers that describe them
-    -D, --http-dump-dir=<str> write each raw message to its own file in DIR
-    --http-chunks             show the captured chunks live instead of reassembling messages
-    -I, --intercept=<str>     put an intercepting proxy in the path (HOST:PORT, default
-                              127.0.0.1:8080; 'direct' relays to the real servers)
-    --intercept-port=<int>    loopback port the redirected connections land on (default: 8081)
-    --intercept-ports=<str>   comma separated destination ports to intercept (default: all)
-    --tls-mode=<str>          with -I: 'mitm' (default) tunnels TLS to the proxy, which presents
-                              its own certificate; 'splice' keeps the app's session with the real
-                              server (pinning holds, no CA to trust) and decrypts it with the keys
-                              read inside the process
-    --bridge-port=<int>       splice: port the proxy uses as its upstream proxy (default: 8082)
-    --splice-strict           splice: close a connection rather than let through anything the proxy
-                              could not see (no key, TLS 1.2, not HTTP)
-    --splice-hold-ms=<int>    splice: how long a client record waits for its key (default: 200)
-    --no-block-quic           splice: do not refuse the target's UDP/443 (leave QUIC/HTTP3 flowing,
-                              uncaptured)
-    --keep-connections        with -I: leave alone the connections the target opened before ePtracer
-                              started (by default they are closed, so the app reconnects through the proxy)
-    --proxy-ca=<str>          proxy CA to trust for the spawned process (PEM or DER);
-                              autodetected from the proxy when omitted
-    --check                   check whether this kernel can run ePtracer and exit
+
+What to trace (any combination)
+    -S, --show-syscall        system calls
+    -s, --show-stacktrace     stack traces
+    -H, --show-http           HTTP traffic, TLS included, printed here with bodies decoded
+    -I, --intercept=<str>     HTTP traffic through a proxy (Burp, Caido) at HOST:PORT or PORT,
+                              bare -I: 127.0.0.1:8080. TLS spliced: pinning holds, no CA to trust
+
+Output
+    -f, --log-file=<str>      log to FILE instead of stdout
     -v, --verbose             verbose debug output
+    --check                   check whether this kernel can run ePtracer, then exit
+```
+
+`eptracer --help-all` adds:
+
+```
+Advanced
+    -L, --ssl-lib=<str>       comma separated TLS libraries to hook (default: autodetect)
+    -t, --tls-only            -H: capture TLS traffic only, ignore cleartext sockets
+    -o, --http-only           -H: drop captured payloads that do not look like HTTP
+    --raw                     -H: print the messages exactly as exchanged
+    -d, --http-decode         -H: unchunk and decompress bodies (the default; kept for compatibility)
+    -D, --http-dump-dir=<str> -H: write each raw message to its own file in DIR
+    --http-chunks             -H: show the captured chunks live instead of reassembling messages
+    --tls-mode=<str>          -I: 'splice' (default) or 'mitm'
+    --proxy-ca=<str>          -I mitm: proxy CA to trust for the spawned process (PEM or DER)
+    --bridge-port=<int>       -I: port the proxy uses as its upstream proxy (default: 8082)
+    --intercept-port=<int>    -I: loopback port the redirected connections land on (default: a free one)
+    --intercept-ports=<str>   -I: comma separated destination ports to intercept (default: all)
+    --keep-connections        -I: leave alone the connections opened before ePtracer started
+    --no-block-quic           -I splice: let the target's UDP/443 (QUIC) through, uncaptured
+    --splice-strict           -I splice: close what the proxy could not see (no key, TLS 1.2, not HTTP)
+    --splice-hold-ms=<int>    -I splice: how long a client record waits for its key (default: 200)
 ```
 
 ## How it works
@@ -288,7 +297,7 @@ encodes its real destination. The SNI or `Host` header gives the authority for t
   ────────────      ──────────────────────────    ────────────────    ────────────
    connect(1.2.3.4:443)
         │
-        └──▶ cgroup/connect4 ── rewrite ──▶ 127.0.0.7:8081 ──▶ accept()
+        └──▶ cgroup/connect4 ── rewrite ──▶ 127.0.0.7:<port> ──▶ accept()
                     │                                              │
                     └─ orig_dst_map[5] = 1.2.3.4:443               │  SNI: api.example.com
                                                                    └──▶ CONNECT api.example.com:443
@@ -304,11 +313,11 @@ On Android 15+, netd owns the connect hook exclusively, so the redirect happens 
   BoringSSL (Flutter, some Cronet builds) for `-H`. `-I` covers them all, because it does not
   depend on the library.
 - **Go.** Stripped binaries and Go older than 1.17 are not hooked.
-- **`-d`.** Inflates `gzip` and `deflate` only; `br` and `zstd` are left as they are.
+- **Body decoding (`-H`).** Inflates `gzip` and `deflate` only; `br` and `zstd` are left as they are.
 - **Attaching mid-connection.** Connections already open fall back to the chunk view.
 - **`-I` and IPv6.** Sockets pinned with `IPV6_V6ONLY` cannot be redirected. UDP (QUIC, DNS)
   is not intercepted in mitm mode.
-- **Listener port.** The `--intercept-port` listener accepts loopback only, but the port is
+- **Listener port.** The `-I` listener accepts loopback only, but the port is
   open: do not expose it to untrusted networks.
 
 The full list per feature is in [docs/internals.md](docs/internals.md).
@@ -339,7 +348,7 @@ Submodules: **bpftool** (with **libbpf**), **blazesym**, **argparse**, **log.c**
 | unit (`bench/run_unit.sh`) | TLS records, key store, anchor search, HTTP/1 framing | every build |
 | kernel (`tests/e2e/run.sh`) | Every feature on 5.10, 5.15, 6.1, 6.6, 6.12, 6.18, 7.2, RHEL 9 and bpf-next; 5.4 must be refused | [little-vm-helper](https://github.com/cilium/little-vm-helper) VMs |
 | distro (`tests/distro/run.sh IMAGE`) | TLS libraries of 10 distributions, x86_64 and arm64 | privileged containers |
-| android (`tests/android/run.sh`) | Conscrypt, `--package`, splice, Android 15+ redirect on API 33–36; API 30–32 must be refused | x86_64 emulator |
+| android (`tests/android/run.sh`) | Conscrypt, `-a`/`--package`, splice, Android 15+ redirect on API 33–36; API 30–32 must be refused | x86_64 emulator |
 
 ```sh
 sudo tests/e2e/run.sh                     # this machine
