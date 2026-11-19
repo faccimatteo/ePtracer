@@ -230,6 +230,8 @@ Output
     -f, --log-file=<str>      log to FILE instead of stdout
     -v, --verbose             verbose debug output
     --check                   check whether this kernel can run ePtracer, then exit
+    --json                    machine-readable output: one JSON event per line on stdout (NDJSON),
+                              logs on stderr; a closed stdin stops the tracer
 ```
 
 `eptracer --help-all` adds:

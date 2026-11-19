@@ -35,6 +35,7 @@ struct arguments
 	int   keep_connections;
 	int   verbose;
 	int   check;
+	int   json;
 };
 
 static const char *const eptracer_usages[] = {
@@ -170,6 +171,7 @@ static int parse_args(int argc, char **argv, struct arguments *args)
 		OPT_GROUP("Output"),
 		OPT_STRING ('f', "log-file",        &args->log_file,        "log to FILE instead of stdout", NULL, 0, 0),
 		OPT_BOOLEAN('v', "verbose",         &args->verbose,         "verbose debug output",          NULL, 0, 0),
+		OPT_BOOLEAN( 0 , "json",            &args->json,            "machine-readable output: one JSON event per line on stdout (NDJSON), logs on stderr; a closed stdin stops the tracer", NULL, 0, 0),
 		OPT_BOOLEAN( 0 , "check",           &args->check,           "check whether this kernel can run ePtracer, then exit", NULL, 0, 0),
 
 		OPT_GROUP(eptracer_advanced_group),

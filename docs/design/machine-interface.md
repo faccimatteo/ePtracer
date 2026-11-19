@@ -1,6 +1,7 @@
 # Phase 1: a machine interface for ePtracer (`--json`)
 
-Status: plan, not implemented. Branch: `desktop-app`.
+Status: step 1 implemented (`--json`, session and log events), steps 2–5 to do. Branch:
+`desktop-app`.
 
 ## Why
 
@@ -29,7 +30,8 @@ eptracer -a com.example.app -S -s -I --json
 
 - **`--json`**: stdout carries **NDJSON**, one event per line and nothing else. Human logs
   go to stderr (or `-f FILE`), and they are also emitted as `log` events.
-- **stdin EOF stops the tracer**, like SIGINT, but only in `--json` mode. When the app
+- **stdin EOF stops the tracer**, like SIGINT, but only in `--json` mode and only when stdin
+  is a pipe or a socket (a terminal or `/dev/null` is not a control channel). When the app
   closes the adb or ssh session, the tracer cleans up (BPF programs, cgroup attachments,
   listeners) instead of staying behind, which today means a manual `kill -INT`.
 - **`--json-body-max N`** (default 1 MiB): an HTTP body is cut at N bytes and the event
@@ -53,8 +55,13 @@ Every event has:
 resolved `uid`), `modes` (`["syscall","stack","http","intercept"]`), `intercept`
 (`{"proxy":"127.0.0.1:8080","tls_mode":"splice","bridge_port":8082}`), `tracer_pid`.
 
-**`session.stop`**: once, last line. `reason` (`signal`, `stdin`, `target_exited`,
-`error`), `counters` (events by type, lost ring-buffer events).
+**`session.ready`**: tracing is live. The resolved `pid` or `uid`, and with `-I` the
+`listen_port` of the redirect and the splice `bridge_port`.
+
+**`session.stop`**: once, last line. `reason`: `signal` (SIGINT, SIGTERM, SIGHUP), `stdin`,
+`stdout_closed` (the reader went away: the event is then never read, the reason is for the
+logs), `nothing_to_trace`, `check`, `error` (with `error`, the last error logged).
+`counters`: events by type.
 
 **`syscall`**: `pid`, `name`, `args` as an object with typed values (`fd` int, `filename`
 string, `addr` as a `"0x..."` string, `flags` int), plus `raw`, the six raw arguments. It
@@ -116,7 +123,7 @@ the text output is lost in JSON mode.
 All in C, inside the current binary, with no new dependency (the build stays static musl).
 
 1. **`src/tracers/json_out.c`**, about 300 lines: a minimal writer. It handles string
-   escaping (invalid UTF-8 written as `\u00XX` escapes), base64, ints, hex addresses and
+   escaping (a byte that is not valid UTF-8 becomes U+FFFD), base64, ints, hex addresses and
    arrays. It writes each line in one `write(2)` under a mutex, because the syscall,
    stack, HTTP and bridge threads all emit events. It also owns `seq` and the clock
    offset.
@@ -132,8 +139,9 @@ All in C, inside the current binary, with no new dependency (the build stays sta
      above become `bridge_event(...)` calls; everything else stays a `log` event.
 3. **Logs**: a `log.c` callback (`log_add_callback`) turns each log line into a `log`
    event. In JSON mode the console handler moves to stderr.
-4. **stdout hygiene**: the stray `printf`s (`PID_to_trace:`, `[+] Bye!`, `Logging
-   ePtracer into`) become logs. A test checks that every stdout line parses as JSON.
+4. **stdout hygiene**: the stream writes to a private copy of fd 1, and fd 1 itself is
+   pointed at stderr. Whatever still prints text (tracers not converted yet, libbpf, a
+   spawned target, which inherits fd 1) lands on stderr and can never corrupt the stream.
 5. **stdin EOF**: a thread reading stdin sets `stop_requested` on EOF, the same path
    SIGINT takes.
 6. **Timestamps**: syscall and stack events carry a kernel timestamp (`bpf_ktime_get_boot_ns`)

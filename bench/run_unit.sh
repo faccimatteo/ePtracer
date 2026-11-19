@@ -22,3 +22,7 @@ echo "== tls_anchor =="
 $cc "$here/test_http1_frame.c" "$t/http1_frame.c" -o "$out/test_http1_frame"
 echo "== http1_frame =="
 "$out/test_http1_frame"
+
+$cc "$here/test_json_out.c" "$t/json_out.c" -lpthread -o "$out/test_json_out"
+echo "== json_out =="
+"$out/test_json_out"

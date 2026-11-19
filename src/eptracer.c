@@ -13,6 +13,8 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <sys/utsname.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -22,6 +24,7 @@
 #include "include/bpf/eptracer.skel.h"
 #include "include/http_tracing.h"
 #include "include/http_intercept.h"
+#include "include/json_out.h"
 #include "include/http_ca.h"
 #include "include/http_ca_detect.h"
 #include "include/stack_tracing.h"
@@ -38,6 +41,7 @@ static volatile sig_atomic_t stop_requested = 0;
 static int target_user_ids(uid_t *uid, gid_t *gid, char *name, size_t namesz);
 static int drop_to_target_user(void);
 
+#include "tracers/json_out.c"
 #include "tracers/syscall.c"
 #include "tracers/stacktrace.c"
 #include "tracers/http.c"
@@ -109,6 +113,203 @@ static void on_signal(int sig)
 	stop_requested = 1;
 }
 
+/* --json: why the session ended, for session.stop. Unset at exit means an
+ * error path ended it. */
+static const char *json_stop_reason = NULL;
+static char json_last_error[512];
+static int json_stdin_fd = -1;
+
+#ifndef EPTRACER_VERSION
+#define EPTRACER_VERSION "dev"
+#endif
+
+/*
+ * json_log_cb
+ *
+ * Description:
+ * --json: every log line becomes a 'log' event too, so nothing the text
+ * output says is lost to a consumer of the stream.
+ *
+ * Params:
+ * log_Event *ev: the line, as log.c hands it to its callbacks.
+ * */
+static void json_log_cb(log_Event *ev)
+{
+	char msg[4096], level[8];
+	const char *file = ev->file, *src = NULL;
+	struct json_ev e;
+	size_t n, i;
+
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wformat-nonliteral"
+	vsnprintf(msg, sizeof(msg), ev->fmt, ev->ap);
+#pragma GCC diagnostic pop
+	n = strlen(msg);
+	while (n && (msg[n - 1] == '\n' || msg[n - 1] == '\r' || msg[n - 1] == ' '))
+		msg[--n] = '\0';
+	snprintf(level, sizeof(level), "%s", log_level_string(ev->level));
+	for (i = 0; level[i]; i++)
+		level[i] = (char)tolower((unsigned char)level[i]);
+	/* the path as it was at build time: keep it from src/ on */
+	while (file && (src = strstr(file, "src/")) != NULL && strstr(src + 4, "src/"))
+		file = src + 4;
+	if (file && (src = strstr(file, "src/")) != NULL)
+		file = src + 4;
+	if (ev->level >= LOG_ERROR)
+		snprintf(json_last_error, sizeof(json_last_error), "%s", msg);
+
+	json_begin(&e, "log", 0);
+	json_str(&e, "level", level);
+	json_str(&e, "msg", msg);
+	json_str(&e, "file", file);
+	json_int(&e, "line", ev->line);
+	json_emit(&e);
+}
+
+static void json_count_cb(const char *type, unsigned long long n, void *ctx)
+{
+	json_uint((struct json_ev *)ctx, type, n);
+}
+
+/*
+ * json_session_stop
+ *
+ * Description:
+ * --json: the last event, written at exit whatever path led there.
+ * */
+static void json_session_stop(void)
+{
+	struct json_ev e;
+
+	if (!json_out_enabled())
+		return;
+	json_begin(&e, "session.stop", 0);
+	json_str(&e, "reason", json_stop_reason ? json_stop_reason : "error");
+	if (!json_stop_reason && json_last_error[0])
+		json_str(&e, "error", json_last_error);
+	json_obj_begin(&e, "counters");
+	json_count_each(json_count_cb, &e);
+	json_obj_end(&e);
+	json_emit(&e);
+}
+
+/*
+ * json_stdin_watch
+ *
+ * Description:
+ * --json: stdin is the controlling end of the session (the desktop app's adb
+ * or ssh channel). When it closes, the tracer stops as if interrupted, so
+ * nothing stays behind on the device.
+ * */
+static void *json_stdin_watch(void *unused)
+{
+	char buf[256];
+
+	(void)unused;
+	for (;;) {
+		ssize_t r = read(json_stdin_fd, buf, sizeof(buf));
+
+		if (r > 0)
+			continue;
+		if (r < 0 && errno == EINTR)
+			continue;
+		break;
+	}
+	if (!stop_requested) {
+		json_stop_reason = "stdin";
+		stop_requested = 1;
+	}
+	return NULL;
+}
+
+/*
+ * json_start
+ *
+ * Description:
+ * --json: takes stdout over for the event stream, routes the logs into it, and
+ * watches stdin when it is a pipe or a socket (a terminal or /dev/null is not
+ * a controlling channel: closing it would stop the tracer by accident). The
+ * watched stdin is replaced by /dev/null, so a spawned target cannot read the
+ * channel either.
+ *
+ * Return:
+ * 0, or -1 when the stream could not be set up.
+ * */
+static int json_start(void)
+{
+	struct stat st;
+	pthread_t t;
+
+	if (json_out_start() < 0)
+		return -1;
+	log_add_callback(json_log_cb, NULL, args.verbose ? LOG_DEBUG : LOG_INFO);
+	atexit(json_session_stop);
+	if (fstat(STDIN_FILENO, &st) == 0 && (S_ISFIFO(st.st_mode) || S_ISSOCK(st.st_mode))) {
+		int devnull = open("/dev/null", O_RDONLY | O_CLOEXEC);
+
+		json_stdin_fd = fcntl(STDIN_FILENO, F_DUPFD_CLOEXEC, 3);
+		if (json_stdin_fd >= 0 && devnull >= 0) {
+			dup2(devnull, STDIN_FILENO);
+			if (pthread_create(&t, NULL, json_stdin_watch, NULL) == 0)
+				pthread_detach(t);
+		}
+		if (devnull >= 0)
+			close(devnull);
+	}
+	return 0;
+}
+
+/*
+ * json_session_start
+ *
+ * Description:
+ * --json: the first event, what this run was asked to do.
+ * */
+static void json_session_start(int splice)
+{
+	struct json_ev e;
+	struct utsname u;
+
+	json_begin(&e, "session.start", 0);
+	json_str(&e, "version", EPTRACER_VERSION);
+	if (uname(&u) == 0) {
+		json_str(&e, "arch", u.machine);
+		json_str(&e, "kernel", u.release);
+	}
+	json_obj_begin(&e, "target");
+	if (args.program && *args.program)
+		json_str(&e, "program", args.program);
+	if (args.process_pid && *args.process_pid)
+		json_int(&e, "pid", atoll(args.process_pid));
+	if (args.package && *args.package)
+		json_str(&e, "package", args.package);
+	if (args.uid > 0)
+		json_int(&e, "uid", args.uid);
+	json_bool(&e, "follow_forks", args.follow_forks);
+	json_obj_end(&e);
+	json_arr_begin(&e, "modes");
+	if (args.show_syscall)
+		json_str(&e, NULL, "syscall");
+	if (args.show_stacktrace)
+		json_str(&e, NULL, "stack");
+	if (args.show_http)
+		json_str(&e, NULL, "http");
+	if (args.intercept && *args.intercept)
+		json_str(&e, NULL, "intercept");
+	json_arr_end(&e);
+	if (args.intercept && *args.intercept) {
+		json_obj_begin(&e, "intercept");
+		json_str(&e, "proxy", args.intercept);
+		json_str(&e, "tls_mode", splice ? "splice" : "mitm");
+		if (splice)
+			json_int(&e, "bridge_port",
+				 args.bridge_port > 0 ? args.bridge_port : SPLICE_DEFAULT_BRIDGE_PORT);
+		json_obj_end(&e);
+	}
+	json_int(&e, "tracer_pid", getpid());
+	json_emit(&e);
+}
+
 /*
  * libbpf_printf_fn
  *
@@ -158,8 +359,11 @@ static void create_execvp_args(char *program, char **execvp_file, char **execvp_
     
     /* If target program passed as arguments does not contain any argument */
     if (strstr(program, " ") == NULL) {
+        /* argv[0] is the program itself: multi-call binaries (toybox,
+         * busybox) pick the applet from it */
         *execvp_file = program;
-        execvp_argv[0] = NULL;
+        execvp_argv[0] = program;
+        execvp_argv[1] = NULL;
         return;
     }
     
@@ -793,6 +997,9 @@ int main(int argc, char **argv)
      * sent to a port nobody listens on) runs in main(), in a normal context */
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);
+    /* A closed terminal or adb/ssh session hangs the tracer up: tear down
+     * the same way, rather than die with the redirect still in place */
+    signal(SIGHUP, on_signal);
     /* A write to a socket whose peer already closed (an app cancelling an
      * HTTP/2 stream mid-search, a short-lived connection) raises SIGPIPE, whose
      * default action kills the process. Ignore it: the splice bridge checks
@@ -857,6 +1064,12 @@ int main(int argc, char **argv)
 		return 1;
 	}
 
+	/* --json: stdout becomes the event stream before anything is printed */
+	if (args.json && json_start() < 0) {
+		log_error("[!] Cannot set up the JSON event stream on stdout");
+		return 1;
+	}
+
 	/* Logging to file if requested */
 	if (strlen(args.log_file) != 0) {
 		f = fopen(args.log_file, "w+");
@@ -881,8 +1094,10 @@ int main(int argc, char **argv)
 		printf("[!] Failed to initialize ePtracer in logging mode.");
 	};
 	
-	if (args.check)
+	if (args.check) {
+		json_stop_reason = "check";
 		return run_preflight(args.verbose);
+	}
 
 	/* -I splices TLS unless --tls-mode mitm says otherwise; 'direct' relays to
 	 * the real servers, with no proxy to hand the traffic to */
@@ -897,6 +1112,8 @@ int main(int argc, char **argv)
 	} else {
 		splice = intercepting && strcasecmp(args.intercept, INTERCEPT_UPSTREAM_DIRECT) != 0;
 	}
+	if (json_out_enabled())
+		json_session_start(splice);
 	if (splice && (!args.intercept || strlen(args.intercept) == 0)) {
 		log_error("[!] --tls-mode splice needs -I/--intercept HOST:PORT (the proxy)");
 		return 1;
@@ -952,7 +1169,7 @@ int main(int argc, char **argv)
 	} else {
 		process_id = get_PID_to_trace();
 	}
-    printf("PID_to_trace: %s", process_id);
+	log_debug("[+] PID to trace: %s", process_id ? process_id : "(none)");
 	if (!process_id || initialize_array(bpf_map__fd(skel->maps.program_map), process_id) < 0) {
 		log_error("[!] Error setting process to trace. Please make sure to specify one process to trace using PID or consider spawning a new one.");
 		cleanup();
@@ -1122,13 +1339,32 @@ int main(int argc, char **argv)
 
 	if (!args.show_stacktrace && !args.show_syscall && !args.show_http &&
 	    (!args.intercept || strlen(args.intercept) == 0)) {
-		printf("[?] ePtracer is not tracing any event. To trace events, take a look at the usage using --help");
+		log_info("[?] ePtracer is not tracing any event. To trace events, take a look at the usage using --help");
+		json_stop_reason = "nothing_to_trace";
 		release_traced_child();
 		http_ca_cleanup();
         return 0;
 	}
 
 	release_traced_child();
+
+	if (json_out_enabled()) {
+		struct json_ev e;
+
+		/* tracing is live: what the target resolved to, where the proxy
+		 * side listens */
+		json_begin(&e, "session.ready", 0);
+		if (target_uid >= 0)
+			json_int(&e, "uid", target_uid);
+		else
+			json_int(&e, "pid", atoll(process_id));
+		if (intercept_enabled) {
+			json_int(&e, "listen_port", intercept_listen_port);
+			if (splice)
+				json_int(&e, "bridge_port", splice_bridge_listen_port);
+		}
+		json_emit(&e);
+	}
 
 	/* Wait for a stop signal. The worker loops watch the same flag and leave
 	 * their poll on their own, so joining them below returns without help, and
@@ -1137,7 +1373,14 @@ int main(int argc, char **argv)
 		struct timespec pause = { .tv_sec = 0, .tv_nsec = 100 * 1000 * 1000 };
 
 		nanosleep(&pause, NULL);
+		/* --json: nobody reads the stream any more */
+		if (json_out_broken() && !stop_requested) {
+			json_stop_reason = "stdout_closed";
+			stop_requested = 1;
+		}
 	}
+	if (!json_stop_reason)
+		json_stop_reason = "signal";
 
 	for (i = 0; i < thread_index; ++i) {
 		pthread_join(threads[i], NULL);

@@ -62,6 +62,10 @@ CFLAGS 				:= -O2 -Wall -Wformat -Wformat=2 -Wconversion -Wimplicit-fallthrough 
 ifeq ($(STATIC),1)
 CFLAGS				+= -DEPTRACER_STATIC
 endif
+# Reported by --json (session.start)
+EPTRACER_VERSION	?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
+CFLAGS				+= -DEPTRACER_VERSION='"$(EPTRACER_VERSION)"'
+
 
 ALL_LDFLAGS 		:= $(LDFLAGS) $(EXTRA_LDFLAGS) $(LDLIBS)
 
