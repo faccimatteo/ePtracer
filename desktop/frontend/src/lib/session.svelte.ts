@@ -5,11 +5,14 @@
 // slow. `version` is bumped once per batch and the views derive from it.
 import { backend, onEnd, onEvents } from './backend'
 import type {
+  AndroidOptions,
+  AndroidPlan,
   AnyEvent,
   End,
   LogEvent,
   Options,
   ProcessEvent,
+  SessionMeta,
   SessionStart,
   StackEvent,
   SyscallEvent,
@@ -20,7 +23,7 @@ export const MAX_SYSCALLS = 200_000
 export const MAX_STACKS = 20_000
 export const MAX_LOGS = 5_000
 
-export type Status = 'idle' | 'authorizing' | 'running' | 'stopping' | 'ended'
+export type Status = 'idle' | 'authorizing' | 'starting' | 'running' | 'stopping' | 'ended'
 
 export interface ProcRow {
   pid: number
@@ -50,7 +53,8 @@ class Session {
   status = $state<Status>('idle')
   version = $state(0)
   command = $state<string[]>([])
-  options = $state<Options | null>(null)
+  meta = $state<SessionMeta | null>(null)
+  plan = $state<AndroidPlan | null>(null)
   start = $state<SessionStart | null>(null)
   end = $state<End | null>(null)
   error = $state<string | null>(null)
@@ -68,6 +72,9 @@ class Session {
   kernelStacks = new Map<string, StackStat>()
   procs = new Map<number, ProcRow>()
   logs: LogEvent[] = []
+  // -I: what happened to the app's connections and requests, from the log
+  traffic: TrafficRow[] = []
+  trafficStats = { connections: 0, requests: 0, delivered: 0, dropped: 0, problems: 0 }
   total = 0
 
   private subscribed = false
@@ -93,22 +100,61 @@ class Session {
     this.kernelStacks = new Map()
     this.procs = new Map()
     this.logs = []
+    this.traffic = []
+    this.trafficStats = { connections: 0, requests: 0, delivered: 0, dropped: 0, problems: 0 }
     this.total = 0
     this.start = null
     this.end = null
     this.error = null
     this.command = []
+    this.plan = null
     this.version++
   }
 
+  /** a process on this computer, through pkexec */
   async begin(o: Options) {
+    await this.run(
+      {
+        kind: 'local',
+        label: o.target === 'pid' ? `PID ${o.pid}` : [o.program, ...o.args].join(' '),
+        syscalls: o.syscalls,
+        stacks: o.stacks,
+        intercept: false,
+      },
+      'authorizing',
+      async () => {
+        this.command = await backend.start(o)
+      },
+    )
+  }
+
+  /** an app on an Android device, through adb and su */
+  async beginAndroid(o: AndroidOptions, deviceLabel: string) {
+    await this.run(
+      {
+        kind: 'android',
+        label: `${o.package} · ${deviceLabel}`,
+        syscalls: o.syscalls,
+        stacks: o.stacks,
+        intercept: o.intercept,
+      },
+      'starting',
+      async () => {
+        const plan = await backend.startAndroid(o)
+        this.plan = plan
+        this.command = plan.command
+      },
+    )
+  }
+
+  private async run(meta: SessionMeta, first: Status, start: () => Promise<void>) {
     this.subscribe()
     this.reset()
-    this.options = o
-    this.status = 'authorizing'
+    this.meta = meta
+    this.status = first
     this.startedAt = Date.now()
     try {
-      this.command = await backend.start(o)
+      await start()
     } catch (e) {
       this.status = 'idle'
       this.error = String(e)
@@ -116,7 +162,7 @@ class Session {
   }
 
   stop() {
-    if (this.status === 'running' || this.status === 'authorizing') {
+    if (this.status === 'running' || this.status === 'authorizing' || this.status === 'starting') {
       this.status = 'stopping'
       backend.stop()
     }
@@ -143,7 +189,7 @@ class Session {
           this.startedAt = ev.ts / 1e6
           break
         case 'session.ready':
-          if (this.status === 'authorizing') this.status = 'running'
+          if (this.status === 'authorizing' || this.status === 'starting') this.status = 'running'
           break
         case 'syscall':
           this.addSyscall(ev as SyscallEvent)
@@ -159,12 +205,13 @@ class Session {
         case 'log':
           this.logs.push(ev as LogEvent)
           if (this.logs.length > MAX_LOGS) this.logs.splice(0, this.logs.length - MAX_LOGS)
+          this.addTraffic(ev as LogEvent)
           break
       }
     }
     // a session.start without session.ready yet still means the password
     // was accepted
-    if (this.status === 'authorizing' && this.start) this.status = 'running'
+    if ((this.status === 'authorizing' || this.status === 'starting') && this.start) this.status = 'running'
     this.version++
   }
 
@@ -184,6 +231,19 @@ class Session {
     if (this.stacks.length > MAX_STACKS) this.stacks.splice(0, this.stacks.length - MAX_STACKS + 1000)
     aggregate(ev.user ?? [], ev.pid, this.userFuncs, this.userStacks)
     aggregate(ev.kernel ?? [], ev.pid, this.kernelFuncs, this.kernelStacks)
+  }
+
+  private addTraffic(ev: LogEvent) {
+    const kind = trafficKind(ev)
+    if (!kind) return
+    const st = this.trafficStats
+    if (kind === 'connection') st.connections++
+    else if (kind === 'request') st.requests++
+    else if (kind === 'delivered') st.delivered++
+    else if (kind === 'dropped') st.dropped++
+    else if (kind === 'problem') st.problems++
+    this.traffic.push({ ts: ev.ts, seq: ev.seq, kind, text: trafficText(ev.msg) })
+    if (this.traffic.length > MAX_LOGS) this.traffic.splice(0, this.traffic.length - MAX_LOGS)
   }
 
   private addProc(ev: ProcessEvent) {
@@ -209,6 +269,33 @@ class Session {
       row.exit = ev.signal ? `signal ${ev.signal}` : `exit ${ev.exit_code ?? 0}`
     }
   }
+}
+
+export type TrafficKind = 'connection' | 'request' | 'delivered' | 'dropped' | 'problem' | 'info'
+
+export interface TrafficRow {
+  ts: number
+  seq: number
+  kind: TrafficKind
+  text: string
+}
+
+/** The interception lines of the log, by what they say happened */
+function trafficKind(ev: LogEvent): TrafficKind | null {
+  const m = ev.msg
+  if (m.startsWith('[>] intercept')) return 'connection'
+  const bridge = m.startsWith('[bridge]')
+  const splice = /Splice of|Interception of|cannot reach the proxy|did not answer the CONNECT|refused the tunnel/i.test(m)
+  if (!bridge && !splice) return null
+  if (ev.level === 'error' || /cannot be reached|did not answer|refused the tunnel|no captured key/.test(m)) return 'problem'
+  if (/queued for the proxy/.test(m)) return 'request'
+  if (/ delivered/.test(m)) return 'delivered'
+  if (/dropped|abandoned|refused|not delivered/.test(m)) return 'dropped'
+  return 'info'
+}
+
+function trafficText(m: string): string {
+  return m.replace(/^\[bridge\]\s*/, '').replace(/^\[>\]\s*intercept\s*/, '').replace(/\s{2,}/g, '  ')
 }
 
 function aggregate(

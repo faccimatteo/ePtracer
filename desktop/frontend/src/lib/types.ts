@@ -122,3 +122,59 @@ export interface End {
   stderr?: string
   message?: string
 }
+
+// Android (desktop/internal/android)
+
+export interface AndroidDevice {
+  serial: string
+  state: string // device, unauthorized, offline
+  model: string
+  emulator: boolean
+}
+
+export interface AndroidInfo {
+  serial: string
+  model: string
+  android: string
+  abi: string
+  kernel: string
+  root: boolean
+  rootErr?: string
+  binary: string
+  pushed: boolean
+  binaryErr?: string
+  items: CheckItem[] | null
+  supported: boolean
+}
+
+export interface AndroidPackage {
+  name: string
+  uid: number
+  running: boolean
+  system: boolean
+}
+
+export interface AndroidOptions {
+  serial: string
+  package: string
+  syscalls: boolean
+  stacks: boolean
+  intercept: boolean
+  proxy: string
+  serverProxy: string
+}
+
+export interface AndroidPlan {
+  upstream?: string
+  reversed?: number[]
+  command: string[]
+}
+
+/** What a session traces, whatever the target */
+export interface SessionMeta {
+  kind: 'local' | 'android'
+  label: string
+  syscalls: boolean
+  stacks: boolean
+  intercept: boolean
+}

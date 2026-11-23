@@ -1,6 +1,6 @@
 // A fake backend for working on the UI in a plain browser: `npm run dev`, then
 // open http://localhost:5173/?mock. Never active inside the app.
-import type { AnyEvent, End, Options, Preflight, Process } from './types'
+import type { AndroidInfo, AndroidOptions, AnyEvent, End, Options, Preflight, Process } from './types'
 
 type Cb = (...data: unknown[]) => void
 
@@ -60,6 +60,57 @@ export function installMock() {
             emit('session:events', [ev('session.stop', { reason: 'stdin', counters: {} })])
             emit('session:end', { reason: 'stopped', stopReason: 'stdin', exitCode: 0 } satisfies End)
           }, 300)
+        },
+        AndroidDevices: async () => [
+          { serial: '0A1B2C3D4E5F', state: 'device', model: 'Pixel 7a', emulator: false },
+          { serial: 'emulator-5554', state: 'device', model: 'sdk gphone64 x86 64', emulator: true },
+          { serial: 'R58M1234', state: 'unauthorized', model: '', emulator: false },
+        ],
+        AndroidInspect: async (serial: string): Promise<AndroidInfo> => {
+          await new Promise((r) => setTimeout(r, 400))
+          return {
+            serial, model: 'Pixel 7a', android: '14', abi: 'arm64-v8a', kernel: '5.10.198-android13-4',
+            root: true, binary: '/repo/dist/eptracer-aarch64', pushed: true, supported: true,
+            items: [
+              { name: 'kernel', status: 'ok', detail: '5.10.198-android13-4 aarch64' },
+              { name: 'platform', status: 'ok', detail: 'Android 14 (API 34)' },
+              { name: 'privileges', status: 'ok', detail: 'running as root' },
+              { name: 'BTF', status: 'ok', detail: '/sys/kernel/btf/vmlinux' },
+            ],
+          }
+        },
+        AndroidPackages: async () => [
+          { name: 'com.example.bank.test', uid: 10366, running: true, system: false },
+          { name: 'com.example.shop', uid: 10291, running: false, system: false },
+          { name: 'org.example.notes', uid: 10283, running: false, system: false },
+        ],
+        StartAndroidSession: async (o: AndroidOptions) => {
+          seq = 0
+          setTimeout(() => {
+            emit('session:events', [
+              ev('session.start', { version: 'dev', modes: ['intercept'] }),
+              ev('session.ready', { uid: 10366 }),
+              ev('log', { level: 'info', msg: '[+] Tracing every process of ' + o.package + ' (uid 10366)' }),
+            ])
+            let n = 0
+            const hosts = ['api.example.com', 'cdn.example.com', 'auth.example.com']
+            timer = setInterval(() => {
+              n++
+              const h = hosts[n % hosts.length]
+              const b: AnyEvent[] = []
+              if (n % 4 === 1) b.push(ev('log', { level: 'info', msg: `[>] intercept ${h}:443  TLS  pid=25939 comm=OkHttp  via splice` }))
+              b.push(ev('log', { level: 'info', msg: `[bridge] ${n}.0 POST ${h}/v1/session/${n} queued for the proxy` }))
+              if (n % 7 === 0) b.push(ev('log', { level: 'info', msg: `[bridge] ${n}.0 dropped: the proxy answered the app itself` }))
+              else b.push(ev('log', { level: 'info', msg: `[bridge] ${n}.0 ${h}/v1/session/${n} delivered (${500 + n} bytes)` }))
+              if (n % 11 === 0) b.push(ev('log', { level: 'error', msg: `[!] Splice of tracker.example.net:443: the server cannot be reached` }))
+              emit('session:events', b)
+            }, 400)
+          }, 600)
+          return {
+            upstream: '127.0.0.1:8082',
+            reversed: [8090],
+            command: ['adb', '-s', o.serial, 'shell', 'su', '-c', '/data/local/tmp/eptracer-desktop -a ' + o.package + ' -I ' + o.proxy + ' --json'],
+          }
         },
         StartSession: async (o: Options) => {
           seq = 0

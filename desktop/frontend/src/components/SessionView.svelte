@@ -6,9 +6,11 @@
   import StackView from './StackView.svelte'
   import ProcessView from './ProcessView.svelte'
   import LogView from './LogView.svelte'
+  import TrafficView from './TrafficView.svelte'
 
-  type Tab = 'syscalls' | 'stacks' | 'processes' | 'log'
-  let tab = $state<Tab>(session.options?.syscalls ? 'syscalls' : 'stacks')
+  type Tab = 'traffic' | 'syscalls' | 'stacks' | 'processes' | 'log'
+  const m = session.meta
+  let tab = $state<Tab>(m?.intercept ? 'traffic' : m?.syscalls ? 'syscalls' : m?.stacks ? 'stacks' : 'processes')
 
   const counts = $derived.by(() => {
     session.version
@@ -17,15 +19,12 @@
       stacks: session.stackTotal,
       processes: session.procs.size,
       log: session.logs.length,
+      traffic: session.trafficStats.requests,
       total: session.total,
     }
   })
 
-  const targetLabel = $derived.by(() => {
-    const o = session.options
-    if (!o) return ''
-    return o.target === 'pid' ? `PID ${o.pid}` : [o.program, ...o.args].join(' ')
-  })
+  const targetLabel = $derived(session.meta?.label ?? '')
 
   const endText = $derived.by(() => {
     const e = session.end
@@ -38,7 +37,9 @@
       case 'not_authorized':
         return 'This user is not allowed to run ePtracer as administrator.'
       case 'start_failed':
-        return 'ePtracer could not start tracing.'
+        return session.meta?.kind === 'android'
+          ? 'ePtracer could not start on the device.'
+          : 'ePtracer could not start tracing.'
       case 'exited':
         switch (e.stopReason) {
           case 'nothing_to_trace':
@@ -72,6 +73,7 @@
   <div class="bar">
     <span class="pill {session.status}">
       {#if session.status === 'authorizing'}waiting for password
+      {:else if session.status === 'starting'}starting on the device…
       {:else if session.status === 'running'}● tracing
       {:else if session.status === 'stopping'}stopping…
       {:else}ended{/if}
@@ -94,6 +96,14 @@
   {#if session.status === 'authorizing'}
     <div class="notice">Confirm with your password in the system dialog to start tracing.</div>
   {/if}
+  {#if session.plan?.upstream && session.status !== 'ended'}
+    <div class="notice upstream">
+      In your proxy, set the <b>upstream proxy</b> for destination <code>*</code> to
+      <code class="selectable">{session.plan.upstream}</code>
+      <button class="ghost small-btn" onclick={() => backend.copy(session.plan?.upstream ?? '')}>copy</button>
+      <span class="muted">Burp: Settings › Network › Connections › Upstream proxy servers. Without it the proxy answers the app itself and the requests never reach the servers.</span>
+    </div>
+  {/if}
   {#if session.end}
     <div class="notice" class:bad={endBad}>
       {endText}
@@ -104,10 +114,13 @@
   {/if}
 
   <div class="tabs">
-    {#if session.options?.syscalls}
+    {#if session.meta?.intercept}
+      <button class:active={tab === 'traffic'} onclick={() => (tab = 'traffic')}>Traffic<span class="count">{num(counts.traffic)}</span></button>
+    {/if}
+    {#if session.meta?.syscalls}
       <button class:active={tab === 'syscalls'} onclick={() => (tab = 'syscalls')}>System calls<span class="count">{num(counts.syscalls)}</span></button>
     {/if}
-    {#if session.options?.stacks}
+    {#if session.meta?.stacks}
       <button class:active={tab === 'stacks'} onclick={() => (tab = 'stacks')}>Stack traces<span class="count">{num(counts.stacks)}</span></button>
     {/if}
     <button class:active={tab === 'processes'} onclick={() => (tab = 'processes')}>Processes<span class="count">{counts.processes}</span></button>
@@ -115,7 +128,8 @@
   </div>
 
   <div class="body">
-    {#if tab === 'syscalls'}<SyscallView />
+    {#if tab === 'traffic'}<TrafficView />
+    {:else if tab === 'syscalls'}<SyscallView />
     {:else if tab === 'stacks'}<StackView />
     {:else if tab === 'processes'}<ProcessView />
     {:else}<LogView />{/if}
@@ -130,10 +144,13 @@
   .target { max-width: 50vw; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .pill { font-size: 12px; padding: 2px 10px; border-radius: 999px; background: var(--panel-2); border: 1px solid var(--border); white-space: nowrap; }
   .pill.running { color: var(--ok); border-color: var(--ok); }
-  .pill.authorizing, .pill.stopping { color: var(--warn); border-color: var(--warn); }
+  .pill.authorizing, .pill.starting, .pill.stopping { color: var(--warn); border-color: var(--warn); }
   button.ghost { background: none; }
   .notice { padding: 8px 18px; background: var(--panel-2); border-bottom: 1px solid var(--border); font-size: 13px; }
   .notice.bad { color: var(--fail); }
+  .notice.upstream { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+  .notice.upstream .muted { flex-basis: 100%; font-size: 12px; }
+  .small-btn { padding: 1px 8px; font-size: 12px; }
   .notice pre { margin: 6px 0 0; font-family: var(--mono); font-size: 12px; white-space: pre-wrap; color: var(--text); max-height: 140px; overflow: auto; }
   .tabs { padding: 0 12px; background: var(--panel); }
   .body { flex: 1; min-height: 0; display: flex; flex-direction: column; }

@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/faccimatteo/ePtracer/desktop/internal/android"
 	"github.com/faccimatteo/ePtracer/desktop/internal/tracer"
 	"github.com/wailsapp/wails/v2/pkg/runtime"
 )
@@ -72,6 +73,38 @@ func (a *App) StartSession(o tracer.Options) ([]string, error) {
 	}
 	a.sess = s
 	return s.Command, nil
+}
+
+// AndroidDevices lists the devices adb sees.
+func (a *App) AndroidDevices() ([]android.Device, error) {
+	return android.Devices(a.ctx)
+}
+
+// AndroidInspect checks a device: root, ePtracer installed (pushed if
+// missing or outdated), preflight.
+func (a *App) AndroidInspect(serial string) android.Info {
+	return android.Inspect(a.ctx, serial)
+}
+
+// AndroidPackages lists a device's apps.
+func (a *App) AndroidPackages(serial string, withSystem bool) ([]android.Package, error) {
+	return android.Packages(a.ctx, serial, withSystem)
+}
+
+// StartAndroidSession starts tracing an app on a device. The plan says how
+// the ports were wired (the proxy's upstream to set, when intercepting).
+func (a *App) StartAndroidSession(o android.Options) (android.Plan, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.sess != nil {
+		return android.Plan{}, errors.New("a session is already running")
+	}
+	s, plan, err := android.Start(o, &sink{app: a})
+	if err != nil {
+		return plan, err
+	}
+	a.sess = s
+	return plan, nil
 }
 
 // StopSession asks the running session to stop; "session:end" follows.

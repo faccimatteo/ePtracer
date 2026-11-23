@@ -2,15 +2,35 @@
   import { backend } from './lib/backend'
   import { session } from './lib/session.svelte'
   import Setup from './components/Setup.svelte'
+  import AndroidSetup from './components/AndroidSetup.svelte'
   import SessionView from './components/SessionView.svelte'
+
+  type Where = 'local' | 'android'
+  const KEY = 'eptracer.where'
+  function initial(): Where {
+    try {
+      return localStorage.getItem(KEY) === 'android' ? 'android' : 'local'
+    } catch {
+      return 'local'
+    }
+  }
+  let where = $state<Where>(initial())
+
+  function go(w: Where) {
+    if (session.status !== 'idle') return
+    where = w
+    try {
+      localStorage.setItem(KEY, w)
+    } catch {}
+  }
 </script>
 
 <div class="shell">
   <header>
     <div class="brand">ePtracer</div>
     <nav>
-      <span class="where active">This computer</span>
-      <span class="where soon" title="Coming next: an Android device over adb">Android device</span>
+      <button class="where" class:active={where === 'local'} disabled={session.status !== 'idle'} onclick={() => go('local')}>This computer</button>
+      <button class="where" class:active={where === 'android'} disabled={session.status !== 'idle'} onclick={() => go('android')}>Android device</button>
     </nav>
   </header>
 
@@ -20,7 +40,7 @@
       from <code>desktop/</code>.
     </div>
   {:else if session.status === 'idle'}
-    <Setup />
+    {#if where === 'local'}<Setup />{:else}<AndroidSetup />{/if}
   {:else}
     <SessionView />
   {/if}
@@ -38,7 +58,7 @@
   }
   .brand { font-weight: 700; letter-spacing: 0.02em; }
   nav { display: flex; gap: 6px; }
-  .where { padding: 4px 10px; border-radius: 999px; font-size: 13px; color: var(--muted); }
+  .where { padding: 4px 12px; border-radius: 999px; font-size: 13px; color: var(--muted); background: none; border: 1px solid transparent; }
   .where.active { background: var(--row-sel); color: var(--text); }
-  .where.soon { opacity: 0.55; }
+  .where:disabled:not(.active) { opacity: 0.45; }
 </style>

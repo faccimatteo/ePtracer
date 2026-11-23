@@ -1,7 +1,18 @@
 // The Go side, through the globals Wails injects (window.go, window.runtime).
 // Written by hand rather than importing the generated wailsjs/ bindings, so
 // the frontend type-checks and builds without a Wails run first.
-import type { AnyEvent, End, Options, Preflight, Process } from './types'
+import type {
+  AndroidDevice,
+  AndroidInfo,
+  AndroidOptions,
+  AndroidPackage,
+  AndroidPlan,
+  AnyEvent,
+  End,
+  Options,
+  Preflight,
+  Process,
+} from './types'
 
 interface GoApp {
   Preflight(): Promise<Preflight>
@@ -9,6 +20,10 @@ interface GoApp {
   PickProgram(): Promise<string>
   StartSession(o: Options): Promise<string[]>
   StopSession(): Promise<void>
+  AndroidDevices(): Promise<AndroidDevice[] | null>
+  AndroidInspect(serial: string): Promise<AndroidInfo>
+  AndroidPackages(serial: string, withSystem: boolean): Promise<AndroidPackage[] | null>
+  StartAndroidSession(o: AndroidOptions): Promise<AndroidPlan>
 }
 
 interface WailsRuntime {
@@ -35,6 +50,11 @@ export const backend = {
   pickProgram: () => app().PickProgram(),
   start: (o: Options) => app().StartSession(o),
   stop: () => app().StopSession(),
+  androidDevices: async () => (await app().AndroidDevices()) ?? [],
+  androidInspect: (serial: string) => app().AndroidInspect(serial),
+  androidPackages: async (serial: string, withSystem: boolean) =>
+    (await app().AndroidPackages(serial, withSystem)) ?? [],
+  startAndroid: (o: AndroidOptions) => app().StartAndroidSession(o),
   available: () => !!window.go?.main?.App,
   copy: (text: string) =>
     window.runtime ? window.runtime.ClipboardSetText(text) : navigator.clipboard.writeText(text),

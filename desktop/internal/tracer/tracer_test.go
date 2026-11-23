@@ -86,7 +86,7 @@ printf '%s\n' '{"v":1,"seq":3,"ts":3,"type":"session.stop","reason":"stdin"}'
 
 func TestSessionStopOnStdinEOF(t *testing.T) {
 	r := &recSink{ended: make(chan struct{})}
-	s, err := start([]string{"/bin/sh", "-c", fake}, r)
+	s, err := start([]string{"/bin/sh", "-c", fake}, r, Hooks{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -107,7 +107,7 @@ func TestSessionStopOnStdinEOF(t *testing.T) {
 
 func TestSessionStartFailed(t *testing.T) {
 	r := &recSink{ended: make(chan struct{})}
-	if _, err := start([]string{"/bin/sh", "-c", "echo boom >&2; exit 1"}, r); err != nil {
+	if _, err := start([]string{"/bin/sh", "-c", "echo boom >&2; exit 1"}, r, Hooks{}); err != nil {
 		t.Fatal(err)
 	}
 	<-r.ended

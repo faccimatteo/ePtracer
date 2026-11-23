@@ -117,9 +117,24 @@ type Session struct {
 	stopOne sync.Once
 	done    chan struct{}
 
+	// Hooks, for a tracer that is not a local child (Android over adb).
+	hooks Hooks
+
 	mu         sync.Mutex
 	stopReason string
 	sawStart   bool
+	tracerPID  int
+}
+
+// Hooks adapt a session to where the tracer runs.
+type Hooks struct {
+	// Stop is called (in its own goroutine) when the user stops the session,
+	// with the tracer's pid from session.start (0 when not known yet). For a
+	// local tracer closing stdin is enough; over adb it may not reach it.
+	Stop func(tracerPID int)
+	// Ended is called once the session is over, before the sink hears of
+	// it: to remove port forwards and the like.
+	Ended func()
 }
 
 const (
@@ -149,16 +164,23 @@ func Start(opts Options, sink Sink) (*Session, error) {
 			"`sudo " + strings.Join(full, " ") + "` in a terminal instead")
 	}
 
-	return start(full, sink)
+	return start(full, sink, Hooks{})
+}
+
+// StartCommand runs a full command line that ends in an ePtracer --json, such
+// as an `adb shell su -c ...`.
+func StartCommand(full []string, sink Sink, hooks Hooks) (*Session, error) {
+	return start(full, sink, hooks)
 }
 
 // start runs a full command line (tests use it with a fake tracer).
-func start(full []string, sink Sink) (*Session, error) {
+func start(full []string, sink Sink, hooks Hooks) (*Session, error) {
 	var err error
 	s := &Session{
 		Command: full,
 		cmd:     exec.Command(full[0], full[1:]...),
 		sink:    sink,
+		hooks:   hooks,
 		stopped: make(chan struct{}),
 		done:    make(chan struct{}),
 	}
@@ -188,7 +210,11 @@ func start(full []string, sink Sink) (*Session, error) {
 	go func() {
 		<-readDone
 		werr := s.cmd.Wait()
-		s.sink.Ended(s.end(werr, stderr.String()))
+		e := s.end(werr, stderr.String())
+		if s.hooks.Ended != nil {
+			s.hooks.Ended()
+		}
+		s.sink.Ended(e)
 		close(s.done)
 	}()
 	return s, nil
@@ -199,6 +225,12 @@ func (s *Session) Stop() {
 	s.stopOne.Do(func() {
 		close(s.stopped)
 		s.stdin.Close()
+		if s.hooks.Stop != nil {
+			s.mu.Lock()
+			pid := s.tracerPID
+			s.mu.Unlock()
+			go s.hooks.Stop(pid)
+		}
 		go func() {
 			select {
 			case <-s.done:
@@ -267,8 +299,9 @@ func (s *Session) note(line []byte) {
 		return
 	}
 	var ev struct {
-		Type   string `json:"type"`
-		Reason string `json:"reason"`
+		Type      string `json:"type"`
+		Reason    string `json:"reason"`
+		TracerPID int    `json:"tracer_pid"`
 	}
 	if json.Unmarshal(line, &ev) != nil {
 		return
@@ -278,6 +311,7 @@ func (s *Session) note(line []byte) {
 	switch ev.Type {
 	case "session.start":
 		s.sawStart = true
+		s.tracerPID = ev.TracerPID
 	case "session.stop":
 		s.stopReason = ev.Reason
 	}

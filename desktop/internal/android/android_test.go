@@ -1,0 +1,155 @@
+package android
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"reflect"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/faccimatteo/ePtracer/desktop/internal/tracer"
+)
+
+func TestParseDevices(t *testing.T) {
+	out := []byte(`List of devices attached
+0A1B2C3D4E5F         device usb:3-5 product:lynx model:Pixel_7a device:lynx transport_id:5
+emulator-5554          offline transport_id:7
+R58M123                unauthorized usb:1-1 transport_id:9
+
+`)
+	got := parseDevices(out)
+	want := []Device{
+		{Serial: "0A1B2C3D4E5F", State: "device", Model: "Pixel 7a"},
+		{Serial: "emulator-5554", State: "offline", Emulator: true},
+		{Serial: "R58M123", State: "unauthorized"},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %+v", got)
+	}
+}
+
+func TestParsePackages(t *testing.T) {
+	got := parsePackages("package:com.a.b uid:10333,1110333\npackage:hr.x.y uid:10309\n\njunk\n", false)
+	if len(got) != 2 || got[0].Name != "com.a.b" || got[0].UID != 10333 || got[1].UID != 10309 {
+		t.Fatalf("got %+v", got)
+	}
+}
+
+func TestArgv(t *testing.T) {
+	o := Options{Package: "com.example.bank.test", Intercept: true,
+		Proxy: "192.168.0.20:8082", ServerProxy: "127.0.0.1:8090"}
+	got, err := o.Argv()
+	want := []string{"-a", o.Package, "-I", "192.168.0.20:8082", "--server-proxy", "127.0.0.1:8090", "--json"}
+	if err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %q %v", got, err)
+	}
+	o = Options{Package: "com.x.y", Syscalls: true, Stacks: true, Intercept: true}
+	if got, _ := o.Argv(); strings.Join(got, " ") != "-a com.x.y -S -s -I 127.0.0.1:8080 --json" {
+		t.Fatalf("default proxy: %q", got)
+	}
+	bad := []Options{
+		{Package: "com.x.y"},                                         // nothing to trace
+		{Package: "com.x.y; reboot", Syscalls: true},                 // shell injection
+		{Package: "com.x.y", Intercept: true, Proxy: "a'b:1"},        // quote
+		{Package: "com.x.y", Intercept: true, Proxy: "host"},         // no port
+		{Package: "com.x.y", Intercept: true, ServerProxy: "$(x):1"}, // injection
+	}
+	for _, b := range bad {
+		if _, err := b.Argv(); err == nil {
+			t.Errorf("accepted %+v", b)
+		}
+	}
+}
+
+func TestIsLoopback(t *testing.T) {
+	for h, want := range map[string]bool{"127.0.0.1": true, "localhost": true, "[::1]": true,
+		"192.168.0.20": false, "proxy.lan": false} {
+		if isLoopback(h) != want {
+			t.Errorf("%s", h)
+		}
+	}
+}
+
+func TestArch(t *testing.T) {
+	if a, _ := archOf("arm64-v8a"); a != "aarch64" {
+		t.Fatal(a)
+	}
+	if _, err := archOf("armeabi-v7a"); err == nil {
+		t.Fatal("32-bit accepted")
+	}
+}
+
+// Against a real device: EPTRACER_TEST_SERIAL=<serial> go test ./internal/android
+func TestDeviceLive(t *testing.T) {
+	serial := os.Getenv("EPTRACER_TEST_SERIAL")
+	if serial == "" {
+		t.Skip("EPTRACER_TEST_SERIAL not set")
+	}
+	ctx := context.Background()
+	in := Inspect(ctx, serial)
+	t.Logf("%+v", in)
+	if !in.Root || in.BinaryErr != "" || !in.Supported {
+		t.Fatalf("device not ready: %+v", in)
+	}
+	pk, err := Packages(ctx, serial, false)
+	if err != nil || len(pk) == 0 {
+		t.Fatalf("packages: %v %d", err, len(pk))
+	}
+	t.Logf("%d packages, first %+v", len(pk), pk[0])
+}
+
+type liveSink struct {
+	mu    sync.Mutex
+	types map[string]int
+	end   chan tracer.End
+}
+
+func (s *liveSink) Events(b []json.RawMessage) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, r := range b {
+		var ev struct{ Type string }
+		json.Unmarshal(r, &ev)
+		s.types[ev.Type]++
+	}
+}
+func (s *liveSink) Ended(e tracer.End) { s.end <- e }
+
+// A syscall session on a real device:
+// EPTRACER_TEST_SERIAL=<serial> EPTRACER_TEST_PACKAGE=<running app> go test ./internal/android
+func TestSessionLive(t *testing.T) {
+	serial, pkg := os.Getenv("EPTRACER_TEST_SERIAL"), os.Getenv("EPTRACER_TEST_PACKAGE")
+	if serial == "" || pkg == "" {
+		t.Skip("EPTRACER_TEST_SERIAL / EPTRACER_TEST_PACKAGE not set")
+	}
+	if in := Inspect(context.Background(), serial); !in.Supported {
+		t.Fatalf("device not ready: %+v", in)
+	}
+	sk := &liveSink{types: map[string]int{}, end: make(chan tracer.End, 1)}
+	s, plan, err := Start(Options{Serial: serial, Package: pkg, Syscalls: true}, sk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("command: %q", plan.Command)
+	time.Sleep(6 * time.Second)
+	s.Stop()
+	var e tracer.End
+	select {
+	case e = <-sk.end:
+	case <-time.After(20 * time.Second):
+		t.Fatal("the session did not end after Stop")
+	}
+	sk.mu.Lock()
+	defer sk.mu.Unlock()
+	t.Logf("end %+v, events %v", e, sk.types)
+	if e.Reason != "stopped" || sk.types["session.start"] != 1 || sk.types["session.stop"] != 1 || sk.types["syscall"] == 0 {
+		t.Fatalf("unexpected session: %+v %v", e, sk.types)
+	}
+	out, _ := rootShell(context.Background(), serial, "pidof eptracer-desktop || echo none")
+	if out != "none" {
+		t.Fatalf("tracer still running on the device: %s", out)
+	}
+}
