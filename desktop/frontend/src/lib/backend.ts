@@ -9,6 +9,7 @@ import type {
   AndroidPlan,
   AnyEvent,
   End,
+  Opened,
   Options,
   Preflight,
   Process,
@@ -24,6 +25,8 @@ interface GoApp {
   AndroidInspect(serial: string): Promise<AndroidInfo>
   AndroidPackages(serial: string, withSystem: boolean): Promise<AndroidPackage[] | null>
   StartAndroidSession(o: AndroidOptions): Promise<AndroidPlan>
+  SaveRecording(suggested: string): Promise<string>
+  OpenRecording(): Promise<Opened>
 }
 
 interface WailsRuntime {
@@ -55,6 +58,8 @@ export const backend = {
   androidPackages: async (serial: string, withSystem: boolean) =>
     (await app().AndroidPackages(serial, withSystem)) ?? [],
   startAndroid: (o: AndroidOptions) => app().StartAndroidSession(o),
+  saveRecording: (suggested: string) => app().SaveRecording(suggested),
+  openRecording: () => app().OpenRecording(),
   available: () => !!window.go?.main?.App,
   copy: (text: string) =>
     window.runtime ? window.runtime.ClipboardSetText(text) : navigator.clipboard.writeText(text),

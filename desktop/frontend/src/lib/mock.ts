@@ -112,6 +112,24 @@ export function installMock() {
             command: ['adb', '-s', o.serial, 'shell', 'su', '-c', '/data/local/tmp/eptracer-desktop -a ' + o.package + ' -I ' + o.proxy + ' --json'],
           }
         },
+        SaveRecording: async (name: string) => '/home/user/' + name,
+        OpenRecording: async () => {
+          seq = 0
+          const pid = 4242
+          const b: AnyEvent[] = [ev('session.start', { version: 'dev', modes: ['syscall', 'stack'] })]
+          for (let i = 0; i < 3000; i++) {
+            const k = i % 10
+            if (k < 6) b.push(ev('syscall', { pid, tid: pid, name: k < 3 ? 'read' : 'openat', args: k < 3 ? { fd: 3, buf: '0x1', count: 4096 } : { dfd: -100, filename: files[i % files.length], flags: i % 7 === 0 ? 577 : 524288, mode: 0 } }))
+            else {
+              const st = userStacks[i % userStacks.length]
+              b.push(ev('stack', { pid, tid: pid, cpu: 0, user: st.map((sym) => ({ addr: '0x1', sym })), kernel: [] }))
+            }
+          }
+          b.push(ev('session.stop', { reason: 'stdin' }))
+          emit('session:events', b)
+          emit('session:end', { reason: 'recording', exitCode: 0 } satisfies End)
+          return { path: '/home/user/eptracer-api-server-20261123-1200.ndjson', events: b.length, skipped: 0 }
+        },
         StartSession: async (o: Options) => {
           seq = 0
           const pid = o.pid || 51234
@@ -143,6 +161,10 @@ export function installMock() {
                   )
                 }
               }
+              if (n % 9 === 0) b.push(ev('syscall', { pid, tid: pid, name: 'mmap', args: { addr: '0x0', length: 65536, prot: 7, flags: 34, fd: -1, off: 0 } }))
+              if (n % 13 === 0) b.push(ev('syscall', { pid: pid + n, tid: pid + n, name: 'execve', args: { filename: '/system/bin/sh', argv: '0x1', envp: '0x2' } }))
+              if (n === 20) b.push(ev('syscall', { pid, tid: pid, name: 'setuid', args: { uid: 0 } }))
+              if (n % 5 === 0) b.push(ev('syscall', { pid, tid: pid, name: 'openat', args: { dfd: -100, filename: '/data/data/app/shared_prefs/session.xml', flags: 577, mode: 432 } }))
               if (++n % 25 === 0) {
                 b.push(ev('process.start', { pid: pid + n, ppid: pid, comm: 'api-server', via: 'fork' }))
                 b.push(ev('process.exit', { pid: pid + n, comm: 'api-server', exit_code: 0 }))

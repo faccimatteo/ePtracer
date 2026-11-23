@@ -4,7 +4,7 @@
 
   const rows = $derived.by(() => {
     session.version
-    return [...session.procs.values()].sort((a, b) => a.startTs - b.startTs)
+    return [...session.procs.values()].sort((a, b) => a.startTs - b.startTs).map((p) => ({ ...p }))
   })
 </script>
 

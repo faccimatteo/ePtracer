@@ -2,9 +2,11 @@
   import { clock, num, rel, syscallArgs, syscallText } from '../lib/format'
   import { session } from '../lib/session.svelte'
   import type { SyscallEvent } from '../lib/types'
+  import SyscallSummary from './SyscallSummary.svelte'
 
   const ROW = 24
 
+  let view = $state<'summary' | 'events'>('events')
   let query = $state('')
   let names = $state<Set<string>>(new Set()) // empty: all
   let pidFilter = $state<number | null>(null)
@@ -66,13 +68,22 @@
 
 <div class="wrap">
   <div class="tools">
+    <div class="seg">
+      <button class:on={view === 'events'} onclick={() => (view = 'events')}>Events</button>
+      <button class:on={view === 'summary'} onclick={() => (view = 'summary')}>Summary</button>
+    </div>
+    {#if view === 'events'}
     <input type="search" placeholder="Filter: path, fd, name…" bind:value={query} />
     {#if pidFilter !== null}
       <button onclick={() => (pidFilter = null)}>PID {pidFilter} ✕</button>
     {/if}
     <label><input type="checkbox" bind:checked={follow} /> follow</label>
     <span class="muted small">{num(rows.n)} shown{session.syscallDropped ? `, oldest ${num(session.syscallDropped)} dropped` : ''}</span>
+    {/if}
   </div>
+  {#if view === 'summary'}
+    <SyscallSummary />
+  {:else}
   <div class="chips">
     {#each chips as [n, c] (n)}
       <button class="chip" class:on={names.has(n)} onclick={() => toggle(n)}>{n} <span>{num(c)}</span></button>
@@ -128,12 +139,18 @@
       </aside>
     {/if}
   </div>
+{/if}
 </div>
 
 <style>
   .wrap { display: flex; flex-direction: column; flex: 1; min-height: 0; }
   .tools { display: flex; gap: 10px; align-items: center; padding: 10px 14px 6px; }
   .tools input[type='search'] { width: 340px; }
+  .seg { display: flex; }
+  .seg button { border-radius: 0; }
+  .seg button:first-child { border-radius: 6px 0 0 6px; }
+  .seg button:last-child { border-radius: 0 6px 6px 0; border-left: none; }
+  .seg button.on { background: var(--accent); border-color: var(--accent); color: var(--accent-text); }
   .small { font-size: 12px; }
   .chips { display: flex; flex-wrap: wrap; gap: 6px; padding: 0 14px 8px; }
   .chip { font-size: 12px; padding: 2px 8px; border-radius: 999px; font-family: var(--mono); }

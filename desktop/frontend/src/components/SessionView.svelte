@@ -9,8 +9,17 @@
   import TrafficView from './TrafficView.svelte'
 
   type Tab = 'traffic' | 'syscalls' | 'stacks' | 'processes' | 'log'
-  const m = session.meta
-  let tab = $state<Tab>(m?.intercept ? 'traffic' : m?.syscalls ? 'syscalls' : m?.stacks ? 'stacks' : 'processes')
+  // the tabs this session has; a recording only knows once it is loaded
+  const tabs = $derived.by(() => {
+    const m = session.meta
+    const t: Tab[] = []
+    if (m?.intercept) t.push('traffic')
+    if (m?.syscalls) t.push('syscalls')
+    if (m?.stacks) t.push('stacks')
+    return [...t, 'processes', 'log'] as Tab[]
+  })
+  let picked = $state<Tab | null>(null)
+  const tab = $derived<Tab>(picked && tabs.includes(picked) ? picked : tabs[0])
 
   const counts = $derived.by(() => {
     session.version
@@ -36,6 +45,12 @@
         return 'The administrator password was not given: nothing was traced.'
       case 'not_authorized':
         return 'This user is not allowed to run ePtracer as administrator.'
+      case 'recording': {
+        const r = session.recordingInfo
+        return r
+          ? `Recording ${r.path}: ${r.events.toLocaleString()} events${r.skipped ? `, ${r.skipped} lines that are not events skipped` : ''}.`
+          : 'Recording loaded.'
+      }
       case 'start_failed':
         return session.meta?.kind === 'android'
           ? 'ePtracer could not start on the device.'
@@ -52,7 +67,10 @@
     }
   })
   const endBad = $derived(
-    !!session.end && session.end.reason !== 'stopped' && session.end.stopReason !== 'nothing_to_trace',
+    !!session.end &&
+      session.end.reason !== 'stopped' &&
+      session.end.reason !== 'recording' &&
+      session.end.stopReason !== 'nothing_to_trace',
   )
   const lastError = $derived.by(() => {
     session.version
@@ -60,6 +78,16 @@
       if (session.logs[i].level === 'error') return session.logs[i].msg
     return ''
   })
+
+  let saved = $state('')
+  async function save() {
+    try {
+      const p = await backend.saveRecording(session.suggestedName())
+      if (p) saved = p
+    } catch (e) {
+      saved = 'not saved: ' + String(e)
+    }
+  }
 
   let copied = $state(false)
   async function copyCommand() {
@@ -74,6 +102,8 @@
     <span class="pill {session.status}">
       {#if session.status === 'authorizing'}waiting for password
       {:else if session.status === 'starting'}starting on the device…
+      {:else if session.status === 'loading'}opening…
+      {:else if session.meta?.kind === 'recording'}recording
       {:else if session.status === 'running'}● tracing
       {:else if session.status === 'stopping'}stopping…
       {:else}ended{/if}
@@ -81,14 +111,18 @@
     <span class="target mono selectable" title={targetLabel}>{targetLabel}</span>
     <span class="muted small">{num(counts.total)} events</span>
     <div class="spacer"></div>
+    {#if saved}<span class="muted small saved selectable" title={saved}>{saved.startsWith('not saved') ? saved : 'saved to ' + saved}</span>{/if}
+    {#if session.status === 'ended' && session.meta?.kind !== 'recording' && session.total > 0}
+      <button onclick={save} title="All the events of this session, as NDJSON, to open again later">Save recording…</button>
+    {/if}
     {#if session.command.length}
       <button class="ghost" onclick={copyCommand} title={session.command.join(' ')}>
         {copied ? 'copied' : 'copy command'}
       </button>
     {/if}
     {#if session.status === 'ended'}
-      <button class="primary" onclick={() => session.close()}>New session</button>
-    {:else}
+      <button class="primary" onclick={() => session.close()}>{session.meta?.kind === 'recording' ? 'Close' : 'New session'}</button>
+    {:else if session.status !== 'loading'}
       <button class="danger" disabled={session.status === 'stopping'} onclick={() => session.stop()}>Stop</button>
     {/if}
   </div>
@@ -115,16 +149,16 @@
 
   <div class="tabs">
     {#if session.meta?.intercept}
-      <button class:active={tab === 'traffic'} onclick={() => (tab = 'traffic')}>Traffic<span class="count">{num(counts.traffic)}</span></button>
+      <button class:active={tab === 'traffic'} onclick={() => (picked = 'traffic')}>Traffic<span class="count">{num(counts.traffic)}</span></button>
     {/if}
     {#if session.meta?.syscalls}
-      <button class:active={tab === 'syscalls'} onclick={() => (tab = 'syscalls')}>System calls<span class="count">{num(counts.syscalls)}</span></button>
+      <button class:active={tab === 'syscalls'} onclick={() => (picked = 'syscalls')}>System calls<span class="count">{num(counts.syscalls)}</span></button>
     {/if}
     {#if session.meta?.stacks}
-      <button class:active={tab === 'stacks'} onclick={() => (tab = 'stacks')}>Stack traces<span class="count">{num(counts.stacks)}</span></button>
+      <button class:active={tab === 'stacks'} onclick={() => (picked = 'stacks')}>Stack traces<span class="count">{num(counts.stacks)}</span></button>
     {/if}
-    <button class:active={tab === 'processes'} onclick={() => (tab = 'processes')}>Processes<span class="count">{counts.processes}</span></button>
-    <button class:active={tab === 'log'} onclick={() => (tab = 'log')}>Log<span class="count">{counts.log}</span></button>
+    <button class:active={tab === 'processes'} onclick={() => (picked = 'processes')}>Processes<span class="count">{counts.processes}</span></button>
+    <button class:active={tab === 'log'} onclick={() => (picked = 'log')}>Log<span class="count">{counts.log}</span></button>
   </div>
 
   <div class="body">
@@ -144,7 +178,8 @@
   .target { max-width: 50vw; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .pill { font-size: 12px; padding: 2px 10px; border-radius: 999px; background: var(--panel-2); border: 1px solid var(--border); white-space: nowrap; }
   .pill.running { color: var(--ok); border-color: var(--ok); }
-  .pill.authorizing, .pill.starting, .pill.stopping { color: var(--warn); border-color: var(--warn); }
+  .saved { max-width: 280px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .pill.authorizing, .pill.starting, .pill.loading, .pill.stopping { color: var(--warn); border-color: var(--warn); }
   button.ghost { background: none; }
   .notice { padding: 8px 18px; background: var(--panel-2); border-bottom: 1px solid var(--border); font-size: 13px; }
   .notice.bad { color: var(--fail); }

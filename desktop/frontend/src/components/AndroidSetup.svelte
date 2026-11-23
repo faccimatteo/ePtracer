@@ -36,7 +36,31 @@
   let serverProxy = $state((saved.serverProxy as string) ?? '')
   let advanced = $state(!!saved.serverProxy)
 
-  onMount(refreshDevices)
+  // devices come and go (USB, emulators): keep the list current while
+  // this screen is shown
+  onMount(() => {
+    refreshDevices()
+    const t = setInterval(() => {
+      if (!inspecting) quietRefresh()
+    }, 3000)
+    return () => clearInterval(t)
+  })
+
+  async function quietRefresh() {
+    try {
+      const now = await backend.androidDevices()
+      const key = (ds: AndroidDevice[]) => ds.map((d) => d.serial + d.state).join(',')
+      if (key(now) === key(devices)) return
+      devices = now
+      const ready = now.filter((d) => d.state === 'device')
+      if (!ready.some((d) => d.serial === serial)) {
+        serial = ready[0]?.serial ?? ''
+        info = null
+        pkgs = []
+      }
+      if (serial && info?.serial !== serial) inspect()
+    } catch {}
+  }
 
   async function refreshDevices() {
     try {

@@ -32,6 +32,9 @@
       <button class="where" class:active={where === 'local'} disabled={session.status !== 'idle'} onclick={() => go('local')}>This computer</button>
       <button class="where" class:active={where === 'android'} disabled={session.status !== 'idle'} onclick={() => go('android')}>Android device</button>
     </nav>
+    {#if backend.available() && session.status === 'idle'}
+      <button class="open" onclick={() => session.openRecording()} title="A session saved from here, or the output of eptracer --json">Open recording…</button>
+    {/if}
   </header>
 
   {#if !backend.available()}
@@ -61,4 +64,5 @@
   .where { padding: 4px 12px; border-radius: 999px; font-size: 13px; color: var(--muted); background: none; border: 1px solid transparent; }
   .where.active { background: var(--row-sel); color: var(--text); }
   .where:disabled:not(.active) { opacity: 0.45; }
+  .open { margin-left: auto; font-size: 13px; padding: 4px 12px; }
 </style>

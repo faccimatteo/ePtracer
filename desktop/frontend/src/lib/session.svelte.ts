@@ -23,7 +23,7 @@ export const MAX_SYSCALLS = 200_000
 export const MAX_STACKS = 20_000
 export const MAX_LOGS = 5_000
 
-export type Status = 'idle' | 'authorizing' | 'starting' | 'running' | 'stopping' | 'ended'
+export type Status = 'idle' | 'authorizing' | 'starting' | 'loading' | 'running' | 'stopping' | 'ended'
 
 export interface ProcRow {
   pid: number
@@ -58,12 +58,15 @@ class Session {
   start = $state<SessionStart | null>(null)
   end = $state<End | null>(null)
   error = $state<string | null>(null)
+  recordingInfo = $state<{ path: string; events: number; skipped: number } | null>(null)
   startedAt = $state(0) // ms, wall clock of session.start (or of the click)
 
   // non-reactive data, read after `version` changes
   syscalls: SyscallEvent[] = []
   syscallDropped = 0
   syscallCounts = new Map<string, number>()
+  // the Summary: over every syscall of the session, not just the window kept
+  sum = newSummary()
   stacks: StackEvent[] = []
   stackTotal = 0
   userFuncs = new Map<string, FuncStat>()
@@ -92,6 +95,7 @@ class Session {
     this.syscalls = []
     this.syscallDropped = 0
     this.syscallCounts = new Map()
+    this.sum = newSummary()
     this.stacks = []
     this.stackTotal = 0
     this.userFuncs = new Map()
@@ -108,6 +112,7 @@ class Session {
     this.error = null
     this.command = []
     this.plan = null
+    this.recordingInfo = null
     this.version++
   }
 
@@ -147,6 +152,34 @@ class Session {
     )
   }
 
+  /** a saved session, or any `eptracer --json` output */
+  async openRecording() {
+    this.subscribe()
+    this.reset()
+    this.meta = { kind: 'recording', label: '', syscalls: false, stacks: false, intercept: false }
+    this.status = 'loading'
+    try {
+      const o = await backend.openRecording()
+      if (!o.path) {
+        this.status = 'idle'
+        return
+      }
+      this.meta = { ...this.meta, label: o.path.split('/').pop() ?? o.path }
+      this.recordingInfo = o
+    } catch (e) {
+      this.status = 'idle'
+      this.error = String(e)
+    }
+  }
+
+  /** a name for the saved file: what was traced, and when */
+  suggestedName(): string {
+    const what = (this.meta?.label ?? 'session').split(' ')[0].replace(/[^A-Za-z0-9._-]+/g, '_').slice(0, 60)
+    const d = new Date(this.startedAt || Date.now())
+    const pad = (n: number) => String(n).padStart(2, '0')
+    return `eptracer-${what}-${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}.ndjson`
+  }
+
   private async run(meta: SessionMeta, first: Status, start: () => Promise<void>) {
     this.subscribe()
     this.reset()
@@ -175,6 +208,15 @@ class Session {
   }
 
   private finish(e: End) {
+    // a recording says what it holds by its content
+    if (this.meta?.kind === 'recording') {
+      this.meta = {
+        ...this.meta,
+        syscalls: this.syscalls.length > 0,
+        stacks: this.stackTotal > 0,
+        intercept: this.traffic.length > 0,
+      }
+    }
     this.end = e
     this.status = 'ended'
     this.version++
@@ -217,6 +259,7 @@ class Session {
 
   private addSyscall(ev: SyscallEvent) {
     this.syscallCounts.set(ev.name, (this.syscallCounts.get(ev.name) ?? 0) + 1)
+    summarize(this.sum, ev)
     this.syscalls.push(ev)
     if (this.syscalls.length > MAX_SYSCALLS) {
       const cut = this.syscalls.length - MAX_SYSCALLS + 10_000 // trim in chunks
@@ -268,6 +311,93 @@ class Session {
       row.exitTs = ev.ts
       row.exit = ev.signal ? `signal ${ev.signal}` : `exit ${ev.exit_code ?? 0}`
     }
+  }
+}
+
+export interface FileStat {
+  path: string
+  opens: number
+  writes: number // opened for writing, created or truncated
+  pids: Set<number>
+  first: number
+  relative: boolean // relative to a directory fd, not the cwd
+}
+
+export interface Notable {
+  ts: number
+  pid: number
+  name: string
+  what: string
+}
+
+export interface Summary {
+  files: Map<string, FileStat>
+  programs: Notable[]
+  privileges: Notable[]
+  execMemory: Notable[]
+  // syscalls per second, keyed by the second since the epoch
+  perSecond: Map<number, number>
+}
+
+const MAX_NOTABLE = 5000
+
+function newSummary(): Summary {
+  return { files: new Map(), programs: [], privileges: [], execMemory: [], perSecond: new Map() }
+}
+
+const PRIVILEGED = new Set(['setuid', 'setgid', 'capset', 'prctl', 'ptrace', 'mount', 'umount', 'keyctl', 'chown'])
+
+function push(list: Notable[], n: Notable) {
+  if (list.length < MAX_NOTABLE) list.push(n)
+}
+
+function summarize(sum: Summary, ev: SyscallEvent) {
+  const sec = Math.floor(ev.ts / 1e9)
+  sum.perSecond.set(sec, (sum.perSecond.get(sec) ?? 0) + 1)
+  const a = ev.args ?? {}
+  switch (ev.name) {
+    case 'openat': {
+      const path = typeof a.filename === 'string' ? a.filename : null
+      if (!path) break
+      let f = sum.files.get(path)
+      if (!f) {
+        f = { path, opens: 0, writes: 0, pids: new Set(), first: ev.ts, relative: a.dfd !== -100 && !path.startsWith('/') }
+        sum.files.set(path, f)
+      }
+      f.opens++
+      const flags = typeof a.flags === 'number' ? a.flags : 0
+      if ((flags & 3) !== 0 || flags & 0o100 || flags & 0o1000) f.writes++
+      f.pids.add(ev.pid)
+      break
+    }
+    case 'execve':
+      push(sum.programs, { ts: ev.ts, pid: ev.pid, name: 'execve', what: String(a.filename ?? '?') })
+      break
+    case 'mprotect':
+    case 'mmap': {
+      const prot = typeof a.prot === 'number' ? a.prot : 0
+      if (!(prot & 4)) break // PROT_EXEC
+      const anon = ev.name === 'mmap' && a.fd === -1
+      const len = ev.name === 'mmap' ? a.length : a.len
+      push(sum.execMemory, {
+        ts: ev.ts,
+        pid: ev.pid,
+        name: ev.name,
+        what: `${a.addr} · ${len} bytes · ${prot & 2 ? 'writable and executable' : 'executable'}${anon ? ' · anonymous' : ''}`,
+      })
+      break
+    }
+    default:
+      if (PRIVILEGED.has(ev.name)) {
+        push(sum.privileges, {
+          ts: ev.ts,
+          pid: ev.pid,
+          name: ev.name,
+          what: Object.entries(a)
+            .map(([k, v]) => `${k}=${v}`)
+            .join(', '),
+        })
+      }
   }
 }
 

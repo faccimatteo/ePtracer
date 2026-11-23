@@ -116,7 +116,7 @@ export interface Options {
 }
 
 export interface End {
-  reason: 'stopped' | 'exited' | 'auth_dismissed' | 'not_authorized' | 'start_failed'
+  reason: 'stopped' | 'exited' | 'auth_dismissed' | 'not_authorized' | 'start_failed' | 'recording'
   stopReason?: string
   exitCode: number
   stderr?: string
@@ -164,6 +164,12 @@ export interface AndroidOptions {
   serverProxy: string
 }
 
+export interface Opened {
+  path: string
+  events: number
+  skipped: number
+}
+
 export interface AndroidPlan {
   upstream?: string
   reversed?: number[]
@@ -172,7 +178,7 @@ export interface AndroidPlan {
 
 /** What a session traces, whatever the target */
 export interface SessionMeta {
-  kind: 'local' | 'android'
+  kind: 'local' | 'android' | 'recording'
   label: string
   syscalls: boolean
   stacks: boolean

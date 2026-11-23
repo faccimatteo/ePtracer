@@ -1,8 +1,10 @@
 <script lang="ts">
   import { num } from '../lib/format'
   import { session, type FuncStat, type StackStat } from '../lib/session.svelte'
+  import FlameGraph from './FlameGraph.svelte'
 
   let side = $state<'user' | 'kernel'>('user')
+  let view = $state<'flame' | 'functions'>('flame')
   let sortBy = $state<'total' | 'self'>('total')
   let query = $state('')
   let fn = $state<string | null>(null)
@@ -18,10 +20,12 @@
       .filter((f) => !q || f.name.toLowerCase().includes(q))
       .sort((a, b) => b[sortBy] - a[sortBy] || b.total - a.total)
       .slice(0, 300)
+      .map((f) => ({ ...f })) // fresh objects: rows redraw with the new counts
     const top: StackStat[] = [...stacks.values()]
       .filter((s) => !fn || s.frames.includes(fn))
       .sort((a, b) => b.count - a.count)
       .slice(0, 50)
+      .map((s) => ({ ...s, pids: new Set(s.pids) }))
     return { samples, list, top, total: session.stackTotal }
   })
 
@@ -33,6 +37,10 @@
     <div class="seg">
       <button class:on={side === 'user'} onclick={() => { side = 'user'; fn = null }}>User code</button>
       <button class:on={side === 'kernel'} onclick={() => { side = 'kernel'; fn = null }}>Kernel</button>
+    </div>
+    <div class="seg">
+      <button class:on={view === 'flame'} onclick={() => (view = 'flame')}>Flame graph</button>
+      <button class:on={view === 'functions'} onclick={() => (view = 'functions')}>Functions</button>
     </div>
     <input type="search" placeholder="Find a function" bind:value={query} />
     <span class="muted small">
@@ -49,6 +57,12 @@
         No {side} stack was sampled.
       {/if}
     </div>
+  {:else if view === 'flame'}
+    <FlameGraph
+      stacks={side === 'user' ? session.userStacks : session.kernelStacks}
+      version={session.version}
+      {query}
+    />
   {:else}
     <div class="split">
       <section class="funcs">
