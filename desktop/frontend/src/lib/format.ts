@@ -1,0 +1,69 @@
+import type { Frame, SyscallEvent } from './types'
+
+/** "+12.345s" from the session start */
+export function rel(tsNs: number, startMs: number): string {
+  const s = tsNs / 1e9 - startMs / 1e3
+  return (s < 0 ? '-' : '+') + Math.abs(s).toFixed(3) + 's'
+}
+
+export function clock(tsNs: number): string {
+  const d = new Date(tsNs / 1e6)
+  return d.toLocaleTimeString(undefined, { hour12: false }) + '.' + String(d.getMilliseconds()).padStart(3, '0')
+}
+
+export function frameName(f: Frame): string {
+  return f.sym ?? f.addr
+}
+
+export function frameWhere(f: Frame): string {
+  if (!f.file) return ''
+  const file = f.file.split('/').pop()
+  return f.line ? `${file}:${f.line}` : file ?? ''
+}
+
+const OPEN_FLAGS: [number, string][] = [
+  [0o100, 'O_CREAT'],
+  [0o200, 'O_EXCL'],
+  [0o1000, 'O_TRUNC'],
+  [0o2000, 'O_APPEND'],
+  [0o4000, 'O_NONBLOCK'],
+  [0o200000, 'O_DIRECTORY'],
+  [0o400000, 'O_NOFOLLOW'],
+  [0o2000000, 'O_CLOEXEC'],
+]
+
+export function openFlags(flags: number): string {
+  const acc = ['O_RDONLY', 'O_WRONLY', 'O_RDWR', 'O_ACCMODE'][flags & 3]
+  const rest = OPEN_FLAGS.filter(([b]) => flags & b).map(([, n]) => n)
+  return [acc, ...rest].join('|')
+}
+
+const PROT = ['PROT_READ', 'PROT_WRITE', 'PROT_EXEC']
+export function prot(p: number): string {
+  if (!p) return 'PROT_NONE'
+  return PROT.filter((_, i) => p & (1 << i)).join('|')
+}
+
+/** The arguments of a syscall, readable on one line */
+export function syscallArgs(ev: SyscallEvent): string {
+  const a = ev.args ?? {}
+  return Object.entries(a)
+    .map(([k, v]) => {
+      if (v === null || v === undefined) return `${k}=?`
+      if (k === 'flags' && ev.name === 'openat' && typeof v === 'number') return `${k}=${openFlags(v)}`
+      if (k === 'prot' && typeof v === 'number') return `${k}=${prot(v)}`
+      if (k === 'dfd' && v === -100) return `${k}=AT_FDCWD`
+      if (typeof v === 'string' && !v.startsWith('0x')) return `${k}=${JSON.stringify(v)}`
+      return `${k}=${v}`
+    })
+    .join(', ')
+}
+
+/** The text a filter matches a syscall against */
+export function syscallText(ev: SyscallEvent): string {
+  return `${ev.name} ${ev.pid} ${ev.tid} ${Object.values(ev.args ?? {}).join(' ')}`.toLowerCase()
+}
+
+export function num(n: number): string {
+  return n.toLocaleString()
+}

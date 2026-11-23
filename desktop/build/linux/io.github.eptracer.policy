@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC
+ "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<!--
+  Installed by the package to /usr/share/polkit-1/actions/. It gives
+  `pkexec /usr/lib/eptracer/eptracer` its own, readable password dialog, and
+  remembers the password for a few minutes (auth_admin_keep), so stopping and
+  restarting a session does not ask again. Without it pkexec still works,
+  with its generic "run a program as another user" dialog every time.
+-->
+<policyconfig>
+  <vendor>ePtracer</vendor>
+  <vendor_url>https://github.com/faccimatteo/ePtracer</vendor_url>
+  <action id="io.github.eptracer.run">
+    <description>Trace a program with ePtracer</description>
+    <message>Authentication is required to trace system calls and stack traces with ePtracer</message>
+    <icon_name>utilities-system-monitor</icon_name>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/eptracer/eptracer</annotate>
+    <annotate key="org.freedesktop.policykit.exec.allow_gui">false</annotate>
+  </action>
+</policyconfig>
