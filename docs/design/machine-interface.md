@@ -1,7 +1,8 @@
 # Phase 1: a machine interface for ePtracer (`--json`)
 
-Status: step 1 implemented (`--json`, session and log events), steps 2–5 to do. Branch:
-`desktop-app`.
+Status: steps 1–3 implemented (`session.*`, `log`, `syscall`, `stack`, `process.*`,
+`http.*`, plus `check` for `--check`). Step 4 (intercept events) is postponed: the app
+starts with local syscall and stack tracing (see `desktop/`). Branch: `desktop-app`.
 
 ## Why
 
@@ -105,6 +106,14 @@ the structured form of today's `[bridge]` lines. `id` (`"5.3"`), `flow`, `method
 - `revived`: an abandoned copy reused for a re-request;
 - `direct`: a request from Repeater/Intruder sent on ePtracer's own connection;
 - `not_delivered`: with `reason`.
+
+**`process.start`** / **`process.exec`** / **`process.exit`** (`--json` only): the life of
+the traced processes. `pid`, `comm`; `ppid` and `via` (`fork`, `exec`, `uid`, `existing`)
+on start; `cmdline` (array) on start and exec; `exit_code` or `signal` on exit.
+
+**`check`** / **`check.summary`** (`--check --json`): one `check` per preflight line,
+`name`, `status` (`ok`/`warn`/`fail`), `detail`; then `supported`, `failures`, `warnings`,
+and `complete` (false without root: BPF programs were not test-loaded).
 
 **`log`**: every `log_*` line, with `level`, `msg`, `file`, `line`. Nothing that reaches
 the text output is lost in JSON mode.

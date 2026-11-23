@@ -139,7 +139,12 @@ ep_run() {
 	printf '#!/bin/sh\n( %s ) > %s/app.out 2> %s/app.err\necho $? > %s/app.rc\n' \
 		"$cmd" "$R" "$R" "$R" > "$R/app.sh"
 	chmod 755 "$R/app.sh"
-	"$EPTRACER" -p "$R/app.sh" "$@" > "$R/eptracer.log" 2>&1 &
+	# --json: the event stream alone on stdout, the logs apart
+	if [[ " $* " == *" --json "* ]]; then
+		"$EPTRACER" -p "$R/app.sh" "$@" > "$R/events.ndjson" 2> "$R/eptracer.log" &
+	else
+		"$EPTRACER" -p "$R/app.sh" "$@" > "$R/eptracer.log" 2>&1 &
+	fi
 	local epid=$!
 	for _ in $(seq 1 120); do
 		[ -f "$R/app.rc" ] && break
@@ -201,6 +206,25 @@ fi
 if want stack; then
 	ep_run stack "e=\$((\$(date +%s) + 3)); while [ \$(date +%s) -lt \$e ]; do :; done" -s -F
 	expect_log stack "stack samples captured" '^(User|Kernel) stack size -> [0-9]+'
+fi
+
+# ---------------------------------------------------------------- --json
+# the stream the desktop app reads: syscalls, stack samples and the process
+# lifecycle, every line valid, seq increasing, session.start/stop around it
+if want json; then
+	ep_run json "cat /proc/self/status; e=\$((\$(date +%s) + 2)); while [ \$(date +%s) -lt \$e ]; do :; done" -S -s -F --json
+	if [ "$APP_RC" != 0 ]; then
+		result json FAIL "app exit code $APP_RC"
+	elif out="$(python3 "$here/check_json.py" "$OUT/json/events.ndjson" \
+		--expect session.ready \
+		--expect syscall:args.filename=/proc/self/status \
+		--expect stack \
+		--expect process.start \
+		--expect process.exit 2>&1)"; then
+		result json PASS "$out"
+	else
+		result json FAIL "$out"
+	fi
 fi
 
 # ---------------------------------------------------------------- cleartext

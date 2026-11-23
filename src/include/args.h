@@ -36,6 +36,7 @@ struct arguments
 	int   verbose;
 	int   check;
 	int   json;
+	int   json_body_max;
 };
 
 static const char *const eptracer_usages[] = {
@@ -191,6 +192,7 @@ static int parse_args(int argc, char **argv, struct arguments *args)
 		OPT_BOOLEAN( 0 , "no-block-quic",   &args->no_block_quic,   "-I splice: do not refuse the target's UDP/443 (leave QUIC/HTTP3 flowing, uncaptured)", NULL, 0, 0),
 		OPT_BOOLEAN( 0 , "splice-strict",   &args->splice_strict,   "-I splice: close a connection rather than let through anything the proxy could not see (no key, TLS 1.2, not HTTP)", NULL, 0, 0),
 		OPT_INTEGER( 0 , "splice-hold-ms",  &args->splice_hold_ms,  "-I splice: how long a client record waits for its key (default: 200)", NULL, 0, 0),
+		OPT_INTEGER( 0 , "json-body-max",   &args->json_body_max,   "--json: HTTP bodies are cut at this many bytes, \"truncated\":true (default: 1048576)", NULL, 0, 0),
 		OPT_END(),
 	};
 

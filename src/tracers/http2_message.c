@@ -62,6 +62,7 @@ struct http2_stream {
 	__u64  conn_id;
 	__u32  id;
 	char   request_summary[HTTP_REQUEST_LINE_MAX];
+	unsigned int request_id;    /* --json: the request's id, for reply_to */
 	struct http2_half half[2];  /* indexed by enum http_direction */
 };
 
@@ -329,6 +330,18 @@ static void render_http2_message(struct http2_conn *conn, struct http2_stream *s
 
 	if (http2_buf_append(&message, body, body_len) < 0) {
 		log_error("[!] Out of memory while rebuilding an HTTP/2 message");
+		goto out;
+	}
+
+	if (json_out_enabled()) {
+		unsigned int id = ++http_message_seq;
+
+		http_message_json(&context, id, is_response ? stream->request_id : 0, stream->id,
+				  is_response, complete, half->summary, message.data, body_off,
+				  body, body_len, decoded != NULL);
+		if (!is_response)
+			stream->request_id = id;
+		dump_message_to_file(id, is_response, message.data, message.len);
 		goto out;
 	}
 

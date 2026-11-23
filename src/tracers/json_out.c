@@ -27,6 +27,9 @@ static struct {
 	unsigned long long n;
 } json_types[JSON_TYPES_MAX];
 static unsigned long long json_total;
+static size_t json_body_cap = JSON_BODY_MAX_DEFAULT;
+/* CLOCK_REALTIME - CLOCK_BOOTTIME */
+static int64_t json_boot_offset_ns;
 
 int json_out_start(void)
 {
@@ -42,7 +45,18 @@ int json_out_start(void)
 		return -1;
 	}
 	json_fd = fd;
+	json_boot_to_wall(1);   /* fixes the clock offset */
 	return 0;
+}
+
+void json_set_body_max(size_t n)
+{
+	json_body_cap = n;
+}
+
+size_t json_body_max(void)
+{
+	return json_body_cap;
 }
 
 int json_out_enabled(void)
@@ -61,6 +75,22 @@ uint64_t json_now_ns(void)
 
 	clock_gettime(CLOCK_REALTIME, &ts);
 	return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+uint64_t json_boot_to_wall(uint64_t boot_ns)
+{
+	if (!boot_ns)
+		return 0;
+	if (!json_boot_offset_ns) {
+		struct timespec boot, wall;
+
+		if (clock_gettime(CLOCK_BOOTTIME, &boot) == 0 &&
+		    clock_gettime(CLOCK_REALTIME, &wall) == 0)
+			json_boot_offset_ns =
+				((int64_t)wall.tv_sec - (int64_t)boot.tv_sec) * 1000000000LL +
+				((int64_t)wall.tv_nsec - (int64_t)boot.tv_nsec);
+	}
+	return (uint64_t)((int64_t)boot_ns + json_boot_offset_ns);
 }
 
 static int grow(char **buf, size_t *len, size_t *cap, size_t more)

@@ -71,6 +71,8 @@ enum syscall_event_type {
 struct syscall_event_t {
     enum syscall_event_type type;
     int pid;
+    int tid;
+    __u64 ts_ns;    /* bpf_ktime_get_boot_ns(), CLOCK_BOOTTIME */
     __u64 args[6];
     char str1[MAX_BUF_SIZE + 1];
     char str2[MAX_BUF_SIZE + 1];

@@ -5,6 +5,9 @@
 
 static struct blaze_symbolizer *symbolizer = NULL;
 static struct perf_buffer *perf_buf = NULL;
+/* 1 once samples are being taken and read, -1 if that failed: a spawned
+ * target is held until then (see wait_for_stack_tracer) */
+static volatile int stack_tracer_ready = 0;
 
 static long perf_event_open(struct perf_event_attr *hw_event, pid_t pid, int cpu, int group_fd,
 			    unsigned long flags)
@@ -111,6 +114,94 @@ static void show_stack_trace(const __u64 *stack, unsigned long stack_sz, pid_t p
 	blaze_syms_free(result);
 }
 
+/* file:line of a frame, as print_frame shows it */
+static void stack_json_code(struct json_ev *e, const blaze_symbolize_code_info *ci)
+{
+	char path[PATH_MAX];
+
+	if (!ci || !ci->file)
+		return;
+	if (ci->dir)
+		snprintf(path, sizeof(path), "%s/%s", ci->dir, ci->file);
+	else
+		snprintf(path, sizeof(path), "%s", ci->file);
+	json_str(e, "file", path);
+	json_uint(e, "line", ci->line);
+}
+
+/*
+ * stack_frames_json
+ *
+ * Description:
+ * The frames of one stack as a JSON array: every frame has its address, and
+ * when it resolves, the symbol, the symbol's address and offset, the source
+ * line and the functions inlined at that spot.
+ */
+static void stack_frames_json(struct json_ev *e, const char *key, const __u64 *stack,
+			      unsigned long stack_sz, pid_t pid)
+{
+	const struct blaze_syms *result;
+	unsigned long i, j;
+
+	if (pid) {
+		struct blaze_symbolize_src_process src = {
+			.type_size = sizeof(src),
+			.pid = (uint) pid,
+		};
+		result = blaze_symbolize_process_abs_addrs(symbolizer, &src, (const uintptr_t *)stack, stack_sz);
+	} else {
+		struct blaze_symbolize_src_kernel src = {
+			.type_size = sizeof(src),
+		};
+		result = blaze_symbolize_kernel_abs_addrs(symbolizer, &src, (const uintptr_t *)stack, stack_sz);
+	}
+
+	json_arr_begin(e, key);
+	for (i = 0; i < stack_sz; i++) {
+		const struct blaze_sym *sym;
+
+		json_obj_begin(e, NULL);
+		json_hex(e, "addr", stack[i]);
+		if (result && result->cnt > i && result->syms[i].name) {
+			sym = &result->syms[i];
+			json_str(e, "sym", sym->name);
+			json_hex(e, "sym_addr", sym->addr);
+			json_hex(e, "off", sym->offset);
+			stack_json_code(e, &sym->code_info);
+			if (sym->inlined_cnt) {
+				json_arr_begin(e, "inlined");
+				for (j = 0; j < sym->inlined_cnt; j++) {
+					json_obj_begin(e, NULL);
+					json_str(e, "sym", sym->inlined[j].name);
+					stack_json_code(e, &sym->inlined[j].code_info);
+					json_obj_end(e);
+				}
+				json_arr_end(e);
+			}
+		}
+		json_obj_end(e);
+	}
+	json_arr_end(e);
+	blaze_syms_free(result);
+}
+
+static void stack_event_json(const struct stack_trace_t *t, int cpu)
+{
+	struct json_ev e;
+
+	json_begin(&e, "stack", json_boot_to_wall(t->ts_ns));
+	json_int(&e, "pid", t->pid);
+	json_int(&e, "tid", t->tid);
+	json_int(&e, "cpu", cpu);
+	/* bpf_get_stack's result: bytes, or a negative error */
+	stack_frames_json(&e, "kernel", t->kern_stack,
+			  (long)t->kern_stack_size > 0 ? t->kern_stack_size / sizeof(__u64) : 0, 0);
+	stack_frames_json(&e, "user", t->user_stack,
+			  t->user_stack_size > 0 ? (unsigned long)t->user_stack_size / sizeof(__u64) : 0,
+			  t->pid);
+	json_emit(&e);
+}
+
 /*
  * stack_event_handler
  *
@@ -133,7 +224,11 @@ static void stack_event_handler(void *ctx, int cpu, void *stack_data, __u32 stac
 	struct tm *tm;
 	char ts[32];
 	time_t t;
-	
+
+	if (json_out_enabled()) {
+		stack_event_json(e, cpu);
+		return;
+	}
 	time(&t);
 	tm = localtime(&t);
 	strftime(ts, sizeof(ts), "%H:%M:%S", tm);
@@ -144,7 +239,7 @@ static void stack_event_handler(void *ctx, int cpu, void *stack_data, __u32 stac
 	printf("CPU -> %d\n", cpu);
 	
 	/* Showing kernel stack events if any */
-	if (e->kern_stack_size > 0) {
+	if ((long)e->kern_stack_size > 0) {
 	    printf("Kernel stack size -> %ld\n", e->kern_stack_size);
 		printf("Kernel:\n");
 		show_stack_trace(e->kern_stack, e->kern_stack_size / sizeof(__u64), 0);
@@ -214,7 +309,7 @@ void *stack_tracer(void *stack_tracer_arguments)
 		perfd = perf_event_open(&attr, pid, cpu, -1, PERF_FLAG_FD_CLOEXEC);
 		if (perfd < 0) {
 			log_error("[!] Fail to set up performance monitor on a CPU/Core\n");
-			// cleanup();
+			stack_tracer_ready = -1;
 			return NULL;
 		}
 		perfds[cpu] = perfd;
@@ -222,7 +317,7 @@ void *stack_tracer(void *stack_tracer_arguments)
 		/* Assign each CPU a BPF program to analyze stack traces */
 		links[cpu] = bpf_program__attach_perf_event(skel->progs.get_stacktrace, perfd);
 		if (!links[cpu]) {
-			// cleanup();
+			stack_tracer_ready = -1;
 			return NULL;
 		}
 	}
@@ -233,7 +328,7 @@ void *stack_tracer(void *stack_tracer_arguments)
 	symbolizer = blaze_symbolizer_new();
 	if (!symbolizer) {
 		log_error("Fail to create a symbolizer\n");
-		// cleanup();
+		stack_tracer_ready = -1;
 		return NULL;
 	}
 	log_debug("[+] Successfully created blaze symbolizer\n");
@@ -242,10 +337,11 @@ void *stack_tracer(void *stack_tracer_arguments)
 	perf_buf = perf_buffer__new(bpf_map__fd(skel->maps.perfmap), 8, stack_event_handler, NULL, NULL, NULL);
 	if (!perf_buf) {
 		log_error("[!] Error creating perf buffer manager\n");
-		// cleanup();
+		stack_tracer_ready = -1;
 		return NULL;
 	}
 	log_debug("[+] Perf buffer successfully created\n");
+	stack_tracer_ready = 1;
 	log_debug("[+] Polling events from perf buffer...\n");
 	while (!stop_requested && (ret = perf_buffer__poll(perf_buf, 100)) >= 0) {}
 	return NULL;

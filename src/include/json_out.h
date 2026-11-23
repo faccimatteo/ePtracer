@@ -44,6 +44,10 @@ int json_out_broken(void);
 
 /* Wall clock now, in ns since the epoch */
 uint64_t json_now_ns(void);
+/* A kernel timestamp (bpf_ktime_get_boot_ns, CLOCK_BOOTTIME) as wall clock.
+ * CLOCK_BOOTTIME keeps counting through suspend, so the offset to the wall
+ * clock stays put on a phone that sleeps. 0 stays 0 (now, for json_begin). */
+uint64_t json_boot_to_wall(uint64_t boot_ns);
 
 /* ts 0: now */
 void json_begin(struct json_ev *e, const char *type, uint64_t ts);
@@ -64,6 +68,11 @@ void json_arr_end(struct json_ev *e);
 int json_emit(struct json_ev *e);
 /* Frees an event without writing it */
 void json_discard(struct json_ev *e);
+
+/* --json-body-max: HTTP bodies are cut at this many bytes (default 1 MiB) */
+#define JSON_BODY_MAX_DEFAULT (1024 * 1024)
+void json_set_body_max(size_t n);
+size_t json_body_max(void);
 
 /* Events emitted so far, all types / one type */
 unsigned long long json_count_total(void);

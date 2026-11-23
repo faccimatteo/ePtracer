@@ -44,6 +44,7 @@ static int drop_to_target_user(void);
 #include "tracers/json_out.c"
 #include "tracers/syscall.c"
 #include "tracers/stacktrace.c"
+#include "tracers/proc_events.c"
 #include "tracers/http.c"
 #include "tracers/conn_reset.c"
 #include "tracers/http_intercept.c"
@@ -383,8 +384,9 @@ static void create_execvp_args(char *program, char **execvp_file, char **execvp_
  * Description:
  * Finds the unprivileged user ePtracer should run spawned and helper processes
  * as. Under sudo that is the invoking user, read from SUDO_UID/SUDO_GID (the
- * name from SUDO_USER, or resolved from the uid). There is nothing to drop to
- * when ePtracer was not started through sudo.
+ * name from SUDO_USER, or resolved from the uid). Under pkexec (the desktop
+ * app) it is PKEXEC_UID, with the group and name from the password database.
+ * There is nothing to drop to when ePtracer was started by neither.
  *
  * Params:
  * uid_t *uid, gid_t *gid: receive the user and group ids.
@@ -399,7 +401,20 @@ static int target_user_ids(uid_t *uid, gid_t *gid, char *name, size_t namesz)
 	const char *sudo_uid = getenv("SUDO_UID");
 	const char *sudo_gid = getenv("SUDO_GID");
 	const char *sudo_user = getenv("SUDO_USER");
+	const char *pkexec_uid = getenv("PKEXEC_UID");
 
+	if ((!sudo_uid || !sudo_uid[0] || !sudo_gid || !sudo_gid[0]) &&
+	    pkexec_uid && pkexec_uid[0]) {
+		struct passwd *pw = getpwuid((uid_t)strtoul(pkexec_uid, NULL, 10));
+
+		if (!pw || pw->pw_uid == 0)
+			return -1;
+		*uid = pw->pw_uid;
+		*gid = pw->pw_gid;
+		if (name && namesz)
+			snprintf(name, namesz, "%s", pw->pw_name);
+		return 0;
+	}
 	if (!sudo_uid || !sudo_uid[0] || !sudo_gid || !sudo_gid[0])
 		return -1;
 
@@ -802,6 +817,12 @@ static void select_bpf_programs(struct eptracer_bpf *s, struct arguments *a, int
 		bpf_program__set_autoload(s->progs.get_stacktrace, false);
 	if (!a->show_syscall)
 		bpf_program__set_autoload(s->progs.sys_enter_multiplexer, false);
+	/* process.* events are for --json alone */
+	if (!a->json) {
+		bpf_program__set_autoload(s->progs.proc_exec, false);
+		bpf_program__set_autoload(s->progs.proc_setresuid, false);
+		bpf_program__set_autoload(s->progs.proc_setuid, false);
+	}
 	/* the syscall-entry connect redirect, only where the cgroup hook is
 	 * held exclusively (Android 15+): see http_intercept_needs_raw_redirect */
 	if (!a->intercept || !a->intercept[0] || !http_intercept_needs_raw_redirect()) {
@@ -889,6 +910,10 @@ static void disable_http_autoattach(struct eptracer_bpf *skel)
 		skel->progs.probe_hmac_sha512,
 		skel->progs.trace_exec,
 		skel->progs.trace_dlopen,
+		/* attached by proc_events_start, some may be missing */
+		skel->progs.proc_exec,
+		skel->progs.proc_setresuid,
+		skel->progs.proc_setuid,
 	};
 	size_t i = 0;
 
@@ -916,6 +941,25 @@ static void release_traced_child()
 	close(child_start_fd);
 	child_start_fd = -1;
 	log_debug("[+] Traced process released");
+}
+
+/*
+ * wait_for_stack_tracer
+ *
+ * Description:
+ * Waits until the stack sampling is running, so that a spawned process is not
+ * released (and possibly gone) before the first sample can be taken.
+ * */
+static void wait_for_stack_tracer(int timeout_ms)
+{
+	int waited = 0;
+
+	while (!stack_tracer_ready && waited < timeout_ms) {
+		usleep(10000);
+		waited += 10;
+	}
+	if (!stack_tracer_ready)
+		log_error("[!] Stack tracer still not ready after %d ms, starting anyway", timeout_ms);
 }
 
 /*
@@ -1065,6 +1109,12 @@ int main(int argc, char **argv)
 	}
 
 	/* --json: stdout becomes the event stream before anything is printed */
+	if (args.json_body_max < 0) {
+		log_error("[!] --json-body-max must be 0 or more");
+		return 1;
+	}
+	if (args.json_body_max)
+		json_set_body_max((size_t)args.json_body_max);
 	if (args.json && json_start() < 0) {
 		log_error("[!] Cannot set up the JSON event stream on stdout");
 		return 1;
@@ -1201,6 +1251,13 @@ int main(int argc, char **argv)
 		log_info("[+] Following the process tree of %s: %d process%s so far",
 			 process_id, followed, followed == 1 ? "" : "es");
 	}
+	/* process.* events: before a spawned target is let go, so its exec is
+	 * seen */
+	if (json_out_enabled())
+		proc_events_start(skel, target_uid,
+				  args.program && *args.program ? 0 : (pid_t)atoi(process_id),
+				  args.follow_forks && target_uid < 0 ?
+					bpf_map__fd(skel->maps.traced_tgids_map) : -1);
 	if (strncmp(args.process_pid, "", 1) != 0) {
 		log_debug("[+] PID: %s", args.process_pid);
 	}
@@ -1237,6 +1294,7 @@ int main(int argc, char **argv)
 			return 1;
 		}
 		threads[thread_index++] = stack_tracer_thread;
+		wait_for_stack_tracer(5000);
 	}
 	
 	if (args.show_syscall) {
@@ -1385,6 +1443,7 @@ int main(int argc, char **argv)
 	for (i = 0; i < thread_index; ++i) {
 		pthread_join(threads[i], NULL);
 	}
+	proc_events_stop();
 
 	/* Teardown in a normal context: mutexes, joins and frees are allowed here,
 	 * unlike inside the signal handler that raised stop_requested */

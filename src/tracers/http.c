@@ -1108,6 +1108,34 @@ static void decode_http1(const char *data, __u32 len)
  * Params:
  * const struct http_event_t *ev: event pushed by the BPF programs.
  * */
+static void http_json_peer(struct json_ev *e, const struct conn_info_t *conn);
+
+/*
+ * chunk_event_json
+ *
+ * Description:
+ * The --json form of a captured chunk that is not part of an HTTP message
+ * (WebSocket, another protocol over TLS), or of every chunk with --http-chunks.
+ * */
+static void chunk_event_json(const struct http_event_t *ev)
+{
+	struct json_ev e;
+
+	json_begin(&e, "http.data", (__u64)((__s64)ev->timestamp_ns + http_clock_offset_ns));
+	json_uint(&e, "conn", ev->stream_id);
+	json_str(&e, "direction", ev->direction == HTTP_EGRESS ? "out" : "in");
+	json_str(&e, "source", ev->source == HTTP_SRC_TLS ? "tls" : "cleartext");
+	json_uint(&e, "pid", ev->pid);
+	json_uint(&e, "tid", ev->tid);
+	json_strn(&e, "comm", ev->comm, strnlen(ev->comm, sizeof(ev->comm)));
+	http_json_peer(&e, &ev->conn);
+	json_b64(&e, "data", ev->data,
+		 ev->data_len < sizeof(ev->data) ? ev->data_len : sizeof(ev->data));
+	json_uint(&e, "len", ev->total_len);
+	json_bool(&e, "truncated", ev->truncated || ev->data_len < ev->total_len);
+	json_emit(&e);
+}
+
 static void print_chunk_event(const struct http_event_t *ev)
 {
 	char peer[INET6_ADDRSTRLEN + 16] = {0};
@@ -1116,6 +1144,11 @@ static void print_chunk_event(const struct http_event_t *ev)
 	time_t seconds;
 	__s64 wall_ns = 0;
 	const char *layer = NULL, *arrow = NULL;
+
+	if (json_out_enabled()) {
+		chunk_event_json(ev);
+		return;
+	}
 
 	wall_ns = (__s64)ev->timestamp_ns + http_clock_offset_ns;
 	seconds = (time_t)(wall_ns / 1000000000LL);

@@ -68,6 +68,7 @@ struct http_conn_state {
 	char   request_line[HTTP_REQUEST_LINE_MAX];
 	int    head_request;
 	__u8   protocol_class;
+	unsigned int request_id;  /* --json: id of the last request, for reply_to */
 };
 
 static struct http_stream http_streams[HTTP_MAX_STREAMS];
@@ -803,6 +804,202 @@ static void print_message_banner(const struct http_stream *stream, const char *s
 	printf("───────────────────────────────────────────────────────────────────────────\n");
 }
 
+/* The peer of a message as {"ip":..,"port":..} */
+static void http_json_peer(struct json_ev *e, const struct conn_info_t *conn)
+{
+	char addr[INET6_ADDRSTRLEN] = {0};
+
+	if (!((conn->family == 4 && inet_ntop(AF_INET, conn->daddr, addr, sizeof(addr))) ||
+	      (conn->family == 6 && inet_ntop(AF_INET6, conn->daddr, addr, sizeof(addr))))) {
+		json_null(e, "peer");
+		return;
+	}
+	json_obj_begin(e, "peer");
+	json_str(e, "ip", addr);
+	json_uint(e, "port", conn->dport);
+	json_obj_end(e);
+}
+
+/*
+ * http_message_json
+ *
+ * Description:
+ * The --json form of a reassembled message (HTTP/1.x or HTTP/2): the start line
+ * split in its parts, the header fields in order with their duplicates, and the
+ * body in base64, decoded as the text output decodes it, cut at --json-body-max.
+ *
+ * Params:
+ * ctx: who exchanged it, over which connection, when.
+ * id, reply_to: this message's number and, for a response, its request's (0: none).
+ * h2_stream: the HTTP/2 stream id, 0 for HTTP/1.
+ * summary: "METHOD URL" for a request.
+ * head, head_len: start line and header fields, CRLF separated.
+ * body, body_len, decoded: the body, and whether it was unchunked/inflated.
+ * */
+static void http_message_json(const struct http_stream *ctx, unsigned int id,
+			      unsigned int reply_to, __u32 h2_stream, int is_response,
+			      int complete, const char *summary, const char *head,
+			      size_t head_len, const char *body, size_t body_len, int decoded)
+{
+	size_t pos = 0, eol, line_end, max = json_body_max();
+	const char *proto = NULL, *sp;
+	size_t proto_len = 0;
+	char proto_lc[16];
+	struct json_ev e;
+	size_t i;
+
+	/* HTTP timestamps are bpf_ktime_get_ns(), CLOCK_MONOTONIC */
+	json_begin(&e, "http.message",
+		   ctx->first_ts ? (__u64)((__s64)ctx->first_ts + http_clock_offset_ns) : 0);
+	json_uint(&e, "id", id);
+	json_uint(&e, "conn", ctx->stream_id);
+	if (h2_stream)
+		json_uint(&e, "stream", h2_stream);
+	json_str(&e, "kind", is_response ? "response" : "request");
+	if (is_response && reply_to)
+		json_uint(&e, "reply_to", reply_to);
+
+	/* the start line: "VERSION STATUS REASON" or "METHOD TARGET VERSION" */
+	eol = 0;
+	while (eol < head_len && head[eol] != '\n')
+		eol++;
+	line_end = eol > 0 && head[eol - 1] == '\r' ? eol - 1 : eol;
+	if (is_response) {
+		proto = head;
+		sp = memchr(head, ' ', line_end);
+		proto_len = sp ? (size_t)(sp - head) : line_end;
+	} else {
+		for (i = line_end; i > 0 && head[i - 1] != ' '; i--)
+			;
+		proto = head + i;
+		proto_len = line_end - i;
+	}
+	if (proto_len >= sizeof(proto_lc))
+		proto_len = sizeof(proto_lc) - 1;
+	for (i = 0; i < proto_len; i++)
+		proto_lc[i] = (char)tolower((unsigned char)proto[i]);
+	proto_lc[proto_len] = '\0';
+	json_str(&e, "proto", proto_lc);
+	json_str(&e, "source", ctx->source == HTTP_SRC_TLS ? "tls" : "cleartext");
+	json_uint(&e, "pid", ctx->pid);
+	json_uint(&e, "tid", ctx->tid);
+	json_strn(&e, "comm", ctx->comm, strnlen(ctx->comm, sizeof(ctx->comm)));
+	http_json_peer(&e, &ctx->conn);
+
+	if (is_response) {
+		const char *status = memchr(head, ' ', line_end);
+
+		if (status) {
+			const char *reason;
+
+			status++;
+			reason = memchr(status, ' ', line_end - (size_t)(status - head));
+			json_int(&e, "status", atoi(status));
+			if (reason)
+				json_strn(&e, "reason", reason + 1,
+					  line_end - (size_t)(reason + 1 - head));
+		}
+	} else {
+		sp = strchr(summary, ' ');
+		if (sp) {
+			json_strn(&e, "method", summary, (size_t)(sp - summary));
+			json_str(&e, "url", sp + 1);
+		} else {
+			json_str(&e, "url", summary);
+		}
+	}
+
+	/* header fields, after the start line, up to the empty line */
+	json_arr_begin(&e, "headers");
+	for (pos = eol + 1; pos < head_len; pos = eol + 1) {
+		const char *line = head + pos, *colon;
+		size_t name_len, vstart;
+
+		eol = pos;
+		while (eol < head_len && head[eol] != '\n')
+			eol++;
+		line_end = eol > pos && head[eol - 1] == '\r' ? eol - 1 : eol;
+		if (line_end == pos)
+			break;
+		colon = memchr(line, ':', line_end - pos);
+		if (!colon)
+			continue;
+		name_len = (size_t)(colon - line);
+		vstart = name_len + 1;
+		while (pos + vstart < line_end && (line[vstart] == ' ' || line[vstart] == '\t'))
+			vstart++;
+		json_arr_begin(&e, NULL);
+		json_strn(&e, NULL, line, name_len);
+		json_strn(&e, NULL, line + vstart, line_end - pos - vstart);
+		json_arr_end(&e);
+	}
+	json_arr_end(&e);
+
+	json_b64(&e, "body", body, body_len > max ? max : body_len);
+	json_uint(&e, "body_len", body_len);
+	json_bool(&e, "truncated", body_len > max);
+	json_bool(&e, "complete", complete);
+	json_bool(&e, "decoded", decoded);
+	if (ctx->lost_bytes)
+		json_bool(&e, "lost_bytes", 1);
+	json_emit(&e);
+}
+
+/*
+ * render_message_json
+ *
+ * Description:
+ * render_message for --json: the same framing and body decoding, one event.
+ * */
+static void render_message_json(struct http_stream *stream, struct http_conn_state *conn_state,
+				const char *msg, size_t len, int complete, int is_response,
+				const char *summary)
+{
+	char encoding[64] = {0};
+	char *decoded = NULL, *unchunked = NULL;
+	const char *body;
+	size_t body_off = 0, body_len, msg_len = 0, decoded_len = 0;
+	int chunked = 0;
+	unsigned int id = ++http_message_seq;
+
+	if (http1_frame(msg, len, conn_state->head_request, &msg_len, &body_off, &chunked) ==
+	    HTTP_FRAME_INVALID || body_off == 0 || body_off > len) {
+		ssize_t end = memfind(msg, len, "\r\n\r\n", 4);
+
+		body_off = end < 0 ? len : (size_t)end + 4;
+		chunked = 0;
+	}
+	body = msg + body_off;
+	body_len = len - body_off;
+
+	if (http_decode_bodies && chunked) {
+		size_t encoded_end = 0, plain_len = 0;
+
+		unchunked = malloc(body_len ? body_len : 1);
+		if (unchunked &&
+		    chunked_walk(body, body_len, &encoded_end, unchunked, &plain_len) == 1) {
+			body = unchunked;
+			body_len = plain_len;
+		}
+	}
+	if (http_decode_bodies &&
+	    header_value(msg, body_off, "content-encoding", encoding, sizeof(encoding)) &&
+	    (contains_ci(encoding, "gzip") || contains_ci(encoding, "deflate"))) {
+		decoded = inflate_body(body, body_len, &decoded_len);
+		if (decoded) {
+			body = decoded;
+			body_len = decoded_len;
+		}
+	}
+
+	http_message_json(stream, id, is_response ? conn_state->request_id : 0, 0, is_response,
+			  complete, summary, msg, body_off, body, body_len, body != msg + body_off);
+	if (!is_response)
+		conn_state->request_id = id;
+	free(unchunked);
+	free(decoded);
+}
+
 /*
  * render_message
  *
@@ -834,6 +1031,13 @@ static void render_message(struct http_stream *stream, const char *msg, size_t l
 		return;
 
 	describe_message(msg, len, is_tls, summary, sizeof(summary));
+	if (json_out_enabled()) {
+		render_message_json(stream, conn_state, msg, len, complete, is_response, summary);
+		if (!is_response)
+			conn_state->head_request = len >= 5 && strncasecmp(msg, "HEAD ", 5) == 0;
+		dump_message_to_file(http_message_seq, is_response, msg, len);
+		return;
+	}
 	print_message_banner(stream, summary, len, is_response, complete,
 			     is_response ? conn_state->request_line : NULL);
 

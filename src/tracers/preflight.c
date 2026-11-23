@@ -40,6 +40,21 @@ static void pf_report(enum pf_status st, const char *what, const char *fmt, ...)
 	vprintf(fmt, ap);
 	va_end(ap);
 	putchar('\n');
+	/* --json: the same line as a "check" event, for the desktop app */
+	if (json_out_enabled()) {
+		static const char *const status[] = { "ok", "warn", "fail" };
+		struct json_ev e;
+		char detail[512];
+
+		va_start(ap, fmt);
+		vsnprintf(detail, sizeof(detail), fmt, ap);
+		va_end(ap);
+		json_begin(&e, "check", 0);
+		json_str(&e, "name", what);
+		json_str(&e, "status", status[st]);
+		json_str(&e, "detail", detail);
+		json_emit(&e);
+	}
 }
 
 /* libbpf is chatty on every rejected load: keep the report readable */
@@ -276,5 +291,16 @@ static int run_preflight(int verbose)
 
 	printf("\n%s: %d failure(s), %d warning(s)\n",
 	       pf_failures ? "NOT SUPPORTED" : "SUPPORTED", pf_failures, pf_warnings);
+	if (json_out_enabled()) {
+		struct json_ev e;
+
+		json_begin(&e, "check.summary", 0);
+		json_bool(&e, "supported", !pf_failures);
+		json_int(&e, "failures", pf_failures);
+		json_int(&e, "warnings", pf_warnings);
+		/* run unprivileged, the kernel features and programs were not probed */
+		json_bool(&e, "complete", geteuid() == 0);
+		json_emit(&e);
+	}
 	return pf_failures ? 1 : 0;
 }
