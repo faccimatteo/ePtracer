@@ -3,7 +3,7 @@
   // block as wide as the samples it is on the stack of. Click a block to zoom
   // into it; the path above it stays as a breadcrumb.
   import type { StackStat } from '../lib/session.svelte'
-  import { UNRESOLVED } from '../lib/format'
+  import { isUnnamed } from '../lib/format'
 
   let { stacks, version, query = '' }: { stacks: Map<string, StackStat>; version: number; query?: string } =
     $props()
@@ -91,8 +91,9 @@
   // warm, distinct but quiet: the classic flame graph palette
   function color(name: string, isRoot: boolean): string {
     if (isRoot) return 'var(--panel-2)'
-    // frames without a symbol: neutral, so the named code stands out
-    if (name === UNRESOLVED) return 'hsl(215, 10%, 72%)'
+    // frames without a symbol: cool greys by file, so the named code stands
+    // out and the libraries still tell apart
+    if (isUnnamed(name)) return `hsl(${200 + (hue(name) % 30)}, 12%, ${66 + ((hue(name) >> 4) % 12)}%)`
     const h = hue(name)
     return `hsl(${10 + (h % 40)}, ${55 + (h % 20)}%, ${62 + ((h >> 5) % 12)}%)`
   }

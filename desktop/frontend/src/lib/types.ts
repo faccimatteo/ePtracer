@@ -22,6 +22,10 @@ export interface Frame {
   sym?: string
   sym_addr?: string
   off?: string
+  // the file the frame is in: for every named frame, and with module_off
+  // (offset in the file) for the frames without a symbol
+  module?: string
+  module_off?: string
   file?: string
   line?: number
   inlined?: { sym: string; file?: string; line?: number }[]

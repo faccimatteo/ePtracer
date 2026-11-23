@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { openFlags, prot, stackNames, syscallArgs, UNRESOLVED } from './format'
+import { frameName, openFlags, prot, stackNames, syscallArgs, UNRESOLVED } from './format'
 import type { SyscallEvent } from './types'
 
 describe('stackNames', () => {
@@ -34,6 +34,19 @@ describe('stackNames', () => {
       UNRESOLVED,
       'main',
     ])
+  })
+
+  it('names frames without a symbol by their file', () => {
+    const frames = [
+      { addr: '0x7a01', module: '/apex/com.android.art/lib64/libart.so', module_off: '0x3a1f0' },
+      { addr: '0x7a02', module: '/apex/com.android.art/lib64/libart.so', module_off: '0x3a2c4' },
+      { addr: '0x7b00', module: '/data/app/~~x/base.apk!/lib/arm64-v8a/libnative.so', module_off: '0x10' },
+      { addr: '0x7c00', sym: 'art_quick_invoke_stub', module: '/apex/com.android.art/lib64/libart.so' },
+      { addr: '0x7d00' },
+    ]
+    expect(stackNames(frames)).toEqual(['[libart.so]', '[libnative.so]', 'art_quick_invoke_stub', UNRESOLVED])
+    expect(frameName(frames[0])).toBe('libart.so+0x3a1f0')
+    expect(frameName(frames[4])).toBe('0x7d00')
   })
 
   it('drops only a trailing null frame', () => {

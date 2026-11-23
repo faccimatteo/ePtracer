@@ -13,23 +13,37 @@ export function clock(tsNs: number): string {
 
 export const UNRESOLVED = '[unresolved]'
 
+/** A frame without a symbol, named by its file: "[libart.so]" */
+export function isUnnamed(name: string): boolean {
+  return name.startsWith('[') && name.endsWith(']')
+}
+
+function basename(p: string): string {
+  // "base.apk!/lib/arm64-v8a/libfoo.so" (in an APK) as well as a path
+  return p.split(/[/!]/).pop() || p
+}
+
+/** The name of a frame for display: symbol, else file+offset, else address */
 export function frameName(f: Frame): string {
-  return f.sym ?? f.addr
+  if (f.sym) return f.sym
+  if (f.module) return `${basename(f.module)}+${f.module_off ?? '?'}`
+  return f.addr
 }
 
 /**
- * The names of a stack's frames, innermost first, for aggregation: a run of
- * frames without a symbol becomes one [unresolved] (each address apart would
- * split every stack in a different way), and the null return address that
- * ends some unwinds is dropped.
+ * The names of a stack's frames, innermost first, for aggregation. A frame
+ * without a symbol is named by its file ("[libart.so]"; [unresolved] when not
+ * in a file: JIT code, anonymous memory), and a run of such frames in the same
+ * file is one frame: each address apart would split every stack in a
+ * different way. The null return address ending some unwinds is dropped.
  */
 export function stackNames(frames: Frame[]): string[] {
   const out: string[] = []
   for (let i = 0; i < frames.length; i++) {
     const f = frames[i]
     if (!f.sym && /^0x0*$/.test(f.addr) && i === frames.length - 1) break
-    const n = f.sym ?? UNRESOLVED
-    if (n === UNRESOLVED && out[out.length - 1] === UNRESOLVED) continue
+    const n = f.sym ?? (f.module ? `[${basename(f.module)}]` : UNRESOLVED)
+    if (!f.sym && out[out.length - 1] === n) continue
     out.push(n)
   }
   return out
