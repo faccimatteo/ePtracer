@@ -11,8 +11,28 @@ export function clock(tsNs: number): string {
   return d.toLocaleTimeString(undefined, { hour12: false }) + '.' + String(d.getMilliseconds()).padStart(3, '0')
 }
 
+export const UNRESOLVED = '[unresolved]'
+
 export function frameName(f: Frame): string {
   return f.sym ?? f.addr
+}
+
+/**
+ * The names of a stack's frames, innermost first, for aggregation: a run of
+ * frames without a symbol becomes one [unresolved] (each address apart would
+ * split every stack in a different way), and the null return address that
+ * ends some unwinds is dropped.
+ */
+export function stackNames(frames: Frame[]): string[] {
+  const out: string[] = []
+  for (let i = 0; i < frames.length; i++) {
+    const f = frames[i]
+    if (!f.sym && /^0x0*$/.test(f.addr) && i === frames.length - 1) break
+    const n = f.sym ?? UNRESOLVED
+    if (n === UNRESOLVED && out[out.length - 1] === UNRESOLVED) continue
+    out.push(n)
+  }
+  return out
 }
 
 export function frameWhere(f: Frame): string {

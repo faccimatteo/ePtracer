@@ -48,6 +48,8 @@ Two targets:
   are removed when the session ends.
 - **Server proxy**: `--server-proxy`, for test environments only a proxy can
   reach (see the main README).
+- **Live tests** drive the app themselves (`monkey`, a swipe): an idle app
+  makes no system call.
 - **Traffic tab**: the interception's own account of each connection and
   request (queued, delivered, dropped, problems), from its log. The requests
   themselves are in the proxy.
@@ -85,6 +87,7 @@ go test ./internal/...          # backend (no frontend build needed)
 EPTRACER_TEST_SERIAL=<serial> EPTRACER_TEST_PACKAGE=<running app> \
   go test -run Live ./internal/android   # against a rooted device
 npm --prefix frontend run check  # frontend types
+npm --prefix frontend test       # frontend analysis (Vitest)
 ```
 
 To work on the UI alone in a browser, with a fake backend that streams sample
@@ -93,6 +96,10 @@ events:
 ```sh
 npm --prefix frontend run dev    # then open http://localhost:5173/?mock
 ```
+
+`?mock&rec=/real.ndjson` makes "Open recording" load a real recording placed in
+`frontend/` (`*.ndjson` there is git-ignored): the views on real stacks and
+system calls, without a device.
 
 ## Not yet
 

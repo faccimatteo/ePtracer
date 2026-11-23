@@ -114,6 +114,15 @@ export function installMock() {
         },
         SaveRecording: async (name: string) => '/home/user/' + name,
         OpenRecording: async () => {
+          // ?mock&rec=FILE: a real recording, served by the dev server
+          const rec = new URLSearchParams(location.search).get('rec')
+          if (rec) {
+            const lines = (await (await fetch(rec)).text()).split('\n').filter((l) => l.startsWith('{'))
+            const evs = lines.map((l) => JSON.parse(l) as AnyEvent)
+            for (let i = 0; i < evs.length; i += 2000) emit('session:events', evs.slice(i, i + 2000))
+            emit('session:end', { reason: 'recording', exitCode: 0 } satisfies End)
+            return { path: rec, events: evs.length, skipped: 0 }
+          }
           seq = 0
           const pid = 4242
           const b: AnyEvent[] = [ev('session.start', { version: 'dev', modes: ['syscall', 'stack'] })]

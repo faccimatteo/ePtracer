@@ -134,7 +134,12 @@ func TestSessionLive(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Logf("command: %q", plan.Command)
-	time.Sleep(6 * time.Second)
+	// an idle app makes no system call: bring it to the front and scroll
+	time.Sleep(2 * time.Second)
+	shell(context.Background(), serial, "monkey -p "+pkg+" -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1")
+	time.Sleep(2 * time.Second)
+	shell(context.Background(), serial, "input swipe 500 1500 500 500 300")
+	time.Sleep(2 * time.Second)
 	s.Stop()
 	var e tracer.End
 	select {
@@ -151,5 +156,50 @@ func TestSessionLive(t *testing.T) {
 	out, _ := rootShell(context.Background(), serial, "pidof eptracer-desktop || echo none")
 	if out != "none" {
 		t.Fatalf("tracer still running on the device: %s", out)
+	}
+}
+
+// The port wiring of an intercepting session on a real device: the bridge
+// forwarded here, a loopback proxy reversed to the device, both undone at the
+// end. No proxy needs to listen.
+func TestInterceptWiringLive(t *testing.T) {
+	serial, pkg := os.Getenv("EPTRACER_TEST_SERIAL"), os.Getenv("EPTRACER_TEST_PACKAGE")
+	if serial == "" || pkg == "" {
+		t.Skip("EPTRACER_TEST_SERIAL / EPTRACER_TEST_PACKAGE not set")
+	}
+	ctx := context.Background()
+	if in := Inspect(ctx, serial); !in.Supported {
+		t.Fatalf("device not ready: %+v", in)
+	}
+	sk := &liveSink{types: map[string]int{}, end: make(chan tracer.End, 1)}
+	s, plan, err := Start(Options{Serial: serial, Package: pkg, Intercept: true,
+		Proxy: "127.0.0.1:18080", ServerProxy: "127.0.0.1:18090"}, sk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("plan %+v", plan)
+	fwd, _ := run(ctx, serial, "forward", "--list")
+	rev, _ := run(ctx, serial, "reverse", "--list")
+	if plan.Upstream == "" || !strings.Contains(string(fwd), "tcp:"+strings.TrimPrefix(plan.Upstream, "127.0.0.1:")+" tcp:8082") {
+		t.Errorf("bridge not forwarded: %q / %s", plan.Upstream, fwd)
+	}
+	if !strings.Contains(string(rev), "tcp:18080 tcp:18080") || !strings.Contains(string(rev), "tcp:18090 tcp:18090") {
+		t.Errorf("proxies not reversed: %s", rev)
+	}
+	time.Sleep(4 * time.Second)
+	s.Stop()
+	select {
+	case e := <-sk.end:
+		t.Logf("end %+v events %v", e.Reason, sk.types)
+		if sk.types["session.ready"] != 1 {
+			t.Errorf("the session never got ready: %v", sk.types)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("the session did not end")
+	}
+	fwd, _ = run(ctx, serial, "forward", "--list")
+	rev, _ = run(ctx, serial, "reverse", "--list")
+	if strings.Contains(string(fwd), "tcp:8082") || strings.Contains(string(rev), "18080") || strings.Contains(string(rev), "18090") {
+		t.Errorf("mappings left behind: %s / %s", fwd, rev)
 	}
 }
