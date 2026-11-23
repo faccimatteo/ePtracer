@@ -26,3 +26,21 @@ echo "== http1_frame =="
 $cc "$here/test_json_out.c" "$t/json_out.c" -lpthread -o "$out/test_json_out"
 echo "== json_out =="
 "$out/test_json_out"
+
+# against the blazesym library the tracer links (make builds it): the check
+# to run after moving the submodule
+blz="$root/blazesym/target/release/libblazesym_c.a"
+if [ -f "$blz" ]; then
+	$cc "$here/test_symbolize.c" "$t/symbolize.c" "$blz" -lpthread -ldl -lm -lrt \
+		-o "$out/test_symbolize"
+	# libraries with MiniDebugInfo, good and corrupt (needs binutils and xz)
+	if command -v xz >/dev/null && command -v objcopy >/dev/null; then
+		"$here/fixtures/make_minidebuginfo.sh" "$here/fixtures/mdi.c" "$out/libmdi.so"
+		"$here/fixtures/make_minidebuginfo.sh" "$here/fixtures/mdi.c" "$out/libbad.so" bad
+		export MDI_LIB="$out/libmdi.so" BAD_LIB="$out/libbad.so"
+	fi
+	echo "== symbolize =="
+	"$out/test_symbolize"
+else
+	echo "== symbolize: skipped, build blazesym first (make) =="
+fi

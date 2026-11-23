@@ -164,10 +164,27 @@ $(BPFTOOL): | $(BPFTOOL_OUTPUT)
 
 # Building blazesym. Upstream does not version its Cargo.lock, so ours pins
 # the Rust dependencies of the release binaries (refresh it with
-# `cargo update` in blazesym/ when moving the submodule)
-$(LIBBLAZESYM_OBJ): blazesym.Cargo.lock
+# `cargo generate-lockfile` in blazesym/ when moving the submodule).
+# cargo runs every time (FORCE): it is incremental, and make alone cannot see
+# the submodule move. Without it a moved submodule left the old library in
+# place, linked against the new header (src/include/bpf/blazesym.h links to
+# it): every blaze_sym was read with the wrong layout.
+# blazesym/xz: Android system libraries keep their symbols in .gnu_debugdata
+# (xz-compressed MiniDebugInfo). Without xz blazesym fails the whole request
+# on them, and nearly every Android stack lost all its names. LZMA_API_STATIC
+# builds liblzma from source into the library, for the static build.
+.PHONY: FORCE
+FORCE:
+# patches/blazesym/: fixes not upstream yet, applied once (a patch already in
+# place is detected by its reverse applying cleanly)
+BLAZESYM_PATCHES	:= $(sort $(wildcard $(abspath patches/blazesym)/*.patch))
+$(LIBBLAZESYM_OBJ): blazesym.Cargo.lock FORCE
+	$(Q)for p in $(BLAZESYM_PATCHES); do \
+		(cd $(LIBBLAZESYM_SRC) && (git apply -R --check "$$p" 2>/dev/null || git apply "$$p")) || exit 1; \
+	done
 	$(Q)cp blazesym.Cargo.lock $(LIBBLAZESYM_SRC)/Cargo.lock
-	$(Q)cd $(LIBBLAZESYM_SRC)/capi && $(CARGO) build --release --locked
+	$(Q)cd $(LIBBLAZESYM_SRC)/capi && LZMA_API_STATIC=1 $(CARGO) build --release --locked \
+		--features blazesym/xz
 	$(call msg,LIB,$@)
 	$(Q)cp $@ $(OUTPUT)
 

@@ -1,0 +1,90 @@
+elf: read unaligned symbol tables, carry on without unreadable .gnu_debugdata
+
+Against blazesym 0.2.7 (capi-v0.1.11). Applied by the Makefile before
+building the library; to be proposed upstream.
+
+1. The ELF image inside Android's MiniDebugInfo (.gnu_debugdata) can place
+   .symtab at an offset not aligned for Elf64_Sym (libart.so of Android 14:
+   0x1948c1). The mmap backend then failed with "failed to read slice from
+   mmap"; it now copies the data instead, as the file backend does.
+2. When .symtab is empty and .gnu_debugdata cannot be read (no xz support,
+   or any parse error), the whole request used to fail. The section is now
+   skipped, so that .dynsym still names the exported functions, as before
+   MiniDebugInfo support existed.
+
+Together, on a Pixel 7a, user stack frames of an app went from 1% named
+(every stack through libart.so, libandroid_runtime.so... failing) to
+names for libart internals that no blazesym release gave before.
+
+diff --git a/src/elf/parser.rs b/src/elf/parser.rs
+index 1005f89..f978d36 100644
+--- a/src/elf/parser.rs
++++ b/src/elf/parser.rs
+@@ -912,17 +912,34 @@ where
+             let mut strtab = self.parse_strs(".strtab")?;
+ 
+             if syms.is_empty() {
+-                let data = self.parse_debugdata()?;
+-                if !data.is_empty() {
++                // MiniDebugInfo is a bonus: when it cannot be read (no xz
++                // support, a format we do not handle), carry on without
++                // it, so that `.dynsym` still names the exported functions.
++                let debug = self.parse_debugdata().and_then(|data| {
++                    if data.is_empty() {
++                        return Ok(None)
++                    }
+                     let cache = Cache::new(data.as_slice());
+                     // Because we don't store the decompressed data
+                     // anywhere (and we don't want to to avoid
+                     // self-referentiality), convert the parsed data
+                     // into their owned counterparts.
+-                    syms = cache.parse_syms(".symtab")?.to_owned();
+-                    strtab = cache
++                    let syms = cache.parse_syms(".symtab")?.to_owned();
++                    let strtab = cache
+                         .parse_strs(".strtab")
+                         .map(|strs| Cow::Owned(strs.to_vec()))?;
++                    Ok(Some((syms, strtab)))
++                });
++                match debug {
++                    Ok(Some((debug_syms, debug_strtab))) => {
++                        syms = debug_syms;
++                        strtab = debug_strtab;
++                    }
++                    Ok(None) => (),
++                    Err(_err) => {
++                        #[cfg(feature = "tracing")]
++                        crate::log::debug!("ignoring unreadable .gnu_debugdata: {_err}");
++                    }
+                 }
+             }
+             let cache = SymbolTableCache::new(syms, strtab);
+@@ -1097,12 +1114,23 @@ impl<'elf> BackendImpl<'elf> for &'elf [u8] {
+     where
+         T: Pod + 'elf,
+     {
+-        let value = self
++        let data = self
+             .get(offset as _..)
+-            .ok_or_invalid_data(|| "failed to read slice data: invalid offset")?
+-            .read_pod_slice_ref::<T>(count)
+-            .ok_or_invalid_data(|| "failed to read slice from mmap")?;
+-        Ok(Cow::Borrowed(value))
++            .ok_or_invalid_data(|| "failed to read slice data: invalid offset")?;
++        let mut cursor = data;
++        match cursor.read_pod_slice_ref::<T>(count) {
++            Some(value) => Ok(Cow::Borrowed(value)),
++            // The data is not aligned for `T`, as the symbol table of
++            // the ELF image in Android's MiniDebugInfo
++            // (`.gnu_debugdata`) can be: copy it instead.
++            None => {
++                let mut bytes = data;
++                let vec = read_pod_vec::<T, _>(&mut bytes, count)
++                    .map_err(Error::from)
++                    .context("failed to read slice from mmap")?;
++                Ok(Cow::Owned(vec))
++            }
++        }
+     }
+ }
+ 

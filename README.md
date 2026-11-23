@@ -290,7 +290,9 @@ pushes them to a ring buffer, which `tracers/syscall.c` decodes:
 ![Syscall analysis architecture](docs/eptracer_syscall_analysis.png)
 
 **Stack traces.** A `perf_event` program samples the target with `bpf_get_stack()`, and
-`tracers/stacktrace.c` symbolizes the frames with blazesym:
+`tracers/stacktrace.c` symbolizes the frames with blazesym (Android MiniDebugInfo and kernel
+frames included; frames without a symbol show their file and offset, see
+[internals](docs/internals.md)):
 
 ![Backtrace analysis architecture](docs/eptracer_backtrace_analysis.png)
 

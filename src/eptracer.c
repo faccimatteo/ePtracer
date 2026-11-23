@@ -43,6 +43,7 @@ static int drop_to_target_user(void);
 
 #include "tracers/json_out.c"
 #include "tracers/syscall.c"
+#include "tracers/symbolize.c"
 #include "tracers/stacktrace.c"
 #include "tracers/proc_events.c"
 #include "tracers/http.c"

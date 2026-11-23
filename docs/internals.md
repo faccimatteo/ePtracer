@@ -92,6 +92,37 @@ The authority is recovered from the bytes themselves, peeked before a single one
 
 ![Backtrace analysis architecture](eptracer_backtrace_analysis.png)
 
+Symbolization lives in `tracers/symbolize.c`, a thin layer over blazesym's C API that builds on
+its own, so `bench/test_symbolize.c` checks it against the real library:
+
+- **Explicit options.** Every option whose zero value changed meaning across blazesym releases is
+  set explicitly (`no_map_files`, `vmlinux`), so moving the submodule cannot silently change what
+  is read.
+- **MiniDebugInfo.** Android system libraries (`libart.so`, `libandroid_runtime.so`…) keep their
+  symbols in `.gnu_debugdata`, an xz-compressed symbol table. blazesym is built with its `xz`
+  feature (liblzma compiled in, `LZMA_API_STATIC`): their internal functions get names.
+- **Patched blazesym** (`patches/blazesym/`, applied by `make`): the ELF image inside Android's
+  MiniDebugInfo can place `.symtab` at an unaligned offset (`libart.so`), which blazesym 0.2.7
+  rejected; and an unreadable `.gnu_debugdata` failed the whole request instead of falling back to
+  `.dynsym`. Without the patch nearly every Android stack lost all its names. To be proposed
+  upstream.
+- **One bad file is one bad frame.** blazesym fails a request as a whole when one file defeats it;
+  the frames are then symbolized one by one, so the rest of the stack keeps its names.
+- **Frames without a symbol** come with the file they are in and their offset there
+  (`module`, `module_off` in `--json`; `libfoo.so+0x1234` in the text output), from blazesym's
+  normalizer: what a disassembler needs, and what the desktop app groups by.
+- **Kernel frames on Android.** `kptr_restrict=2` hides kallsyms addresses even from root. ePtracer
+  lowers it to 1 for the instant it takes to copy `/proc/kallsyms`, puts the value back, and
+  symbolizes from the copy, deleted at exit.
+
+**Moving the blazesym submodule.** `git -C blazesym checkout <tag>`, then
+`cargo generate-lockfile` in `blazesym/` and copy its `Cargo.lock` to `blazesym.Cargo.lock`,
+check that `patches/blazesym/*.patch` still apply (or were merged upstream, then delete them),
+`make`, `bench/run_unit.sh`. The library is rebuilt on every `make` (cargo is incremental):
+before, a moved submodule kept the old library against the new header
+(`src/include/bpf/blazesym.h` links to the submodule's), and every symbol came back wrong.
+Recent blazesym needs Rust 1.88, which is why the static build uses Alpine 3.23.
+
 - `src/eptracer.bpf.c` — eBPF programs and maps. Filters events by target PID/program name (via `program_map`).
 - `src/eptracer.c` — userspace entry point: parses arguments, loads the auto-generated skeleton (`eptracer.skel.h`), attaches programs, polls events.
 - `src/tracers/` — event consumers: syscall decoding, stack trace symbolization, HTTP capture (`http.c`), HTTP/1.x message reassembly (`http_message.c`), HTTP/2 frame and HPACK decoding (`http2_message.c`), in-path interception (`http_intercept.c`) and automatic proxy CA trust (`http_ca.c`). The TLS splice is split across `tls_anchor.c` (finding the key-derivation function by its NSS labels, and the SHA-2 HMAC fallback), `tls_keys.c` (the key store with trial decryption), `tls_record.c` (the TLS 1.3 record layer), `tls_splice.c` (the per-connection state machine), `splice_bridge.c` / `splice_bridge_h2.c` (the proxy sandwich and its HTTP/2 termination) and `splice_session.c` (wiring it into the interceptor). The design is written up in [`docs/design/tls-splice-proxy.md`](design/tls-splice-proxy.md).

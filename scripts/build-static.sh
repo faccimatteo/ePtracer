@@ -11,7 +11,7 @@
 set -eu
 
 # pinned by digest (multi-arch index): the release binaries are built in it
-ALPINE_IMAGE=${ALPINE_IMAGE:-alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f}
+ALPINE_IMAGE=${ALPINE_IMAGE:-alpine:3.23@sha256:469c9ea410b9215eaee7976ba6c0639039b444be8e5d638f7abbada189971eb2}
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 
 if [ "${1:-}" != "--inside" ]; then

@@ -3,7 +3,6 @@
 #include <bpf/libbpf.h>
 #include <linux/perf_event.h>
 
-static struct blaze_symbolizer *symbolizer = NULL;
 static struct perf_buffer *perf_buf = NULL;
 /* 1 once samples are being taken and read, -1 if that failed: a spawned
  * target is held until then (see wait_for_stack_tracer) */
@@ -76,42 +75,30 @@ static void print_frame(
 static void show_stack_trace(const __u64 *stack, unsigned long stack_sz, pid_t pid)
 {
 	const struct blaze_symbolize_inlined_fn* inlined;
-	const struct blaze_syms *result;
 	const struct blaze_sym *sym;
+	struct sym_frames f;
 	unsigned long i, j;
 
-	assert(sizeof(uintptr_t) == sizeof(uint64_t));
-
-	if (pid) {
-		struct blaze_symbolize_src_process src = {
-			.type_size = sizeof(src),
-			.pid = (uint) pid,
-		};
-		result = blaze_symbolize_process_abs_addrs(symbolizer, &src, (const uintptr_t *)stack, stack_sz);
-	} else {
-		struct blaze_symbolize_src_kernel src = {
-			.type_size = sizeof(src),
-		};
-		result = blaze_symbolize_kernel_abs_addrs(symbolizer, &src, (const uintptr_t *)stack, stack_sz);
-	}
-
-
-	for (i = 0; i < stack_sz; i++) {
-		if (!result || result->cnt <= i || result->syms[i].name == NULL) {
-			printf("0x%016llx: <no-symbol>\n", stack[i]);
+	symbolize_stack((const uint64_t *)stack, stack_sz, pid, &f);
+	for (i = 0; i < f.n; i++) {
+		sym = f.sym[i];
+		if (!sym) {
+			if (f.mod[i].path)
+				printf("0x%016llx: <no-symbol> %s+0x%llx\n", stack[i],
+				       symbolize_basename(f.mod[i].path), (unsigned long long)f.mod[i].off);
+			else
+				printf("0x%016llx: <no-symbol>\n", stack[i]);
 			continue;
 		}
 
-		sym = &result->syms[i];
 		print_frame(sym->name, stack[i], sym->addr, sym->offset, &sym->code_info);
 
 		for (j = 0; j < sym->inlined_cnt; j++) {
 		  inlined = &sym->inlined[j];
-		  print_frame(sym->name, 0, 0, 0, &inlined->code_info);
+		  print_frame(inlined->name, 0, 0, 0, &inlined->code_info);
 		}
 	}
-
-	blaze_syms_free(result);
+	symbolize_release(&f);
 }
 
 /* file:line of a frame, as print_frame shows it */
@@ -140,33 +127,22 @@ static void stack_json_code(struct json_ev *e, const blaze_symbolize_code_info *
 static void stack_frames_json(struct json_ev *e, const char *key, const __u64 *stack,
 			      unsigned long stack_sz, pid_t pid)
 {
-	const struct blaze_syms *result;
+	struct sym_frames f;
 	unsigned long i, j;
 
-	if (pid) {
-		struct blaze_symbolize_src_process src = {
-			.type_size = sizeof(src),
-			.pid = (uint) pid,
-		};
-		result = blaze_symbolize_process_abs_addrs(symbolizer, &src, (const uintptr_t *)stack, stack_sz);
-	} else {
-		struct blaze_symbolize_src_kernel src = {
-			.type_size = sizeof(src),
-		};
-		result = blaze_symbolize_kernel_abs_addrs(symbolizer, &src, (const uintptr_t *)stack, stack_sz);
-	}
-
+	symbolize_stack((const uint64_t *)stack, stack_sz, pid, &f);
 	json_arr_begin(e, key);
-	for (i = 0; i < stack_sz; i++) {
-		const struct blaze_sym *sym;
+	for (i = 0; i < f.n; i++) {
+		const struct blaze_sym *sym = f.sym[i];
 
 		json_obj_begin(e, NULL);
 		json_hex(e, "addr", stack[i]);
-		if (result && result->cnt > i && result->syms[i].name) {
-			sym = &result->syms[i];
+		if (sym) {
 			json_str(e, "sym", sym->name);
 			json_hex(e, "sym_addr", sym->addr);
 			json_hex(e, "off", sym->offset);
+			if (sym->module)
+				json_str(e, "module", sym->module);
 			stack_json_code(e, &sym->code_info);
 			if (sym->inlined_cnt) {
 				json_arr_begin(e, "inlined");
@@ -178,11 +154,15 @@ static void stack_frames_json(struct json_ev *e, const char *key, const __u64 *s
 				}
 				json_arr_end(e);
 			}
+		} else if (f.mod[i].path) {
+			/* no symbol: the file and the offset in it */
+			json_str(e, "module", f.mod[i].path);
+			json_hex(e, "module_off", f.mod[i].off);
 		}
 		json_obj_end(e);
 	}
 	json_arr_end(e);
-	blaze_syms_free(result);
+	symbolize_release(&f);
 }
 
 static void stack_event_json(const struct stack_trace_t *t, int cpu)
@@ -325,13 +305,22 @@ void *stack_tracer(void *stack_tracer_arguments)
 	/* PERF EVENT INITIALIZATION PART */
 
 	log_debug("[+] Creating blaze symbolizer...\n");
-	symbolizer = blaze_symbolizer_new();
-	if (!symbolizer) {
+	if (symbolize_init() < 0) {
 		log_error("Fail to create a symbolizer\n");
 		stack_tracer_ready = -1;
 		return NULL;
 	}
 	log_debug("[+] Successfully created blaze symbolizer\n");
+	switch (symbolize_kallsyms_snapshot()) {
+	case 1:
+		log_info("[+] Kernel symbols: /proc/kallsyms hides its addresses "
+			 "(kptr_restrict), read once with it lowered for an instant");
+		break;
+	case -1:
+		log_info("[-] Kernel symbols unavailable: /proc/kallsyms hides its "
+			 "addresses, kernel frames stay unnamed");
+		break;
+	}
 
 	log_debug("[+] Creating a BPF perfbuffer manager...\n");
 	perf_buf = perf_buffer__new(bpf_map__fd(skel->maps.perfmap), 8, stack_event_handler, NULL, NULL, NULL);
@@ -344,5 +333,7 @@ void *stack_tracer(void *stack_tracer_arguments)
 	stack_tracer_ready = 1;
 	log_debug("[+] Polling events from perf buffer...\n");
 	while (!stop_requested && (ret = perf_buffer__poll(perf_buf, 100)) >= 0) {}
+	/* the last events were handled above: the kallsyms copy can go */
+	symbolize_fini();
 	return NULL;
 }
