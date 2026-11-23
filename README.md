@@ -170,6 +170,26 @@ Behaviour:
 - **`--splice-strict`.** Closes connections the proxy cannot see (no key, TLS 1.2, non-HTTP).
   Without it, they pass through uninspected.
 
+#### Servers only a proxy can reach (`--server-proxy`)
+
+By default ePtracer connects to the real server itself, at the address the app resolved. A
+test environment behind a VPN or an IP allow-list, or a host that only resolves on another
+network, is then unreachable, and the app hangs on its connect. `--server-proxy HOST:PORT` opens
+that connection as a `CONNECT` **by host name** through an HTTP proxy that has the route, and
+that proxy also resolves the name:
+
+```sh
+# the proxy that reaches the servers runs in a VM on the workstation
+socat TCP-LISTEN:8090,bind=127.0.0.1,fork TCP:172.16.195.148:8080   # on the host
+adb reverse tcp:8090 tcp:8090
+./eptracer -a com.example.app -I 192.168.0.20:8082 --server-proxy 127.0.0.1:8090
+```
+
+That proxy must pass the TLS through **untouched**: if it presents its own certificate, the app
+sees that one instead of the server's and pinning refuses it. In Burp: Settings → Network → TLS
+→ TLS pass through, for the hosts concerned (or `.*`). The proxy that shows the traffic (`-I`) and
+the one that reaches the servers (`--server-proxy`) can be two different proxies.
+
 ### Proxy with its own certificate (`--tls-mode mitm`)
 
 The classic setup: TLS is tunnelled to the proxy, which presents its own certificate. Pinned
@@ -247,6 +267,7 @@ Advanced
     --http-chunks             -H: show the captured chunks live instead of reassembling messages
     --tls-mode=<str>          -I: 'splice' (default) or 'mitm'
     --proxy-ca=<str>          -I mitm: proxy CA to trust for the spawned process (PEM or DER)
+    --server-proxy=<str>      -I splice: reach the real servers through this HTTP proxy (CONNECT by host name)
     --bridge-port=<int>       -I: port the proxy uses as its upstream proxy (default: 8082)
     --intercept-port=<int>    -I: loopback port the redirected connections land on (default: a free one)
     --intercept-ports=<str>   -I: comma separated destination ports to intercept (default: all)
