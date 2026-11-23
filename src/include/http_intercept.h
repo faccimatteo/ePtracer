@@ -139,6 +139,14 @@ void http_intercept_stop(void);
 void http_intercept_set_block_quic(int on);
 
 /*
+ * -I splice, --server-proxy HOST:PORT: the connection to the real server is a
+ * CONNECT tunnel through that HTTP proxy, by host name, instead of a direct
+ * dial of the address the app resolved. "" leaves it direct.
+ * Returns -1 when the endpoint cannot be parsed.
+ */
+int http_intercept_set_server_proxy(const char *spec);
+
+/*
  * `--tls-mode splice` (tracers/splice_session.c): splice TLS with the app's own
  * keys instead of tunnelling it to a MITM proxy. Call before
  * http_intercept_start(), with splice_capture_start() installing the key probes

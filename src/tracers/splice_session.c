@@ -614,6 +614,10 @@ static int splice_start_bridge(void)
 	log_info("[+] TLS splice: set 127.0.0.1:%d as the upstream proxy of %s:%d "
 		 "(Burp: Settings > Network > Connections > Upstream proxy servers)",
 		 splice_bridge_upstream_port(), intercept_upstream_host, intercept_upstream_port);
+	if (intercept_server_proxy_host[0])
+		log_info("[+] TLS splice: the real servers are reached through the proxy at "
+			 "%s:%d, by host name", intercept_server_proxy_host,
+			 intercept_server_proxy_port);
 	if (splice_strict)
 		log_info("[+] TLS splice is strict: what the proxy cannot see never reaches "
 			 "the server");
@@ -627,9 +631,15 @@ static int splice_start_bridge(void)
 static void splice_session(struct intercept_session *session, const char *literal,
 			   int port, const char *authority)
 {
-	int server_fd = intercept_dial(literal, port);
 	int client_fd = -1;
+	int server_fd = -1;
 
+	/* --server-proxy: by host name through the proxy, which resolves it */
+	if (intercept_server_proxy_host[0])
+		server_fd = intercept_connect_via(intercept_server_proxy_host,
+						  intercept_server_proxy_port, authority, port);
+	else
+		server_fd = intercept_dial(literal, port);
 	if (server_fd < 0) {
 		intercept_failed++;
 		log_error("[!] Splice of %s:%d: the server cannot be reached", authority, port);

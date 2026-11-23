@@ -66,6 +66,9 @@ static int intercept_listen_port = INTERCEPT_DEFAULT_PORT;
 static int intercept_direct = 0;             /* no proxy behind ePtracer */
 static char intercept_upstream_host[256] = INTERCEPT_DEFAULT_UPSTREAM_HOST;
 static int  intercept_upstream_port = INTERCEPT_DEFAULT_UPSTREAM_PORT;
+/* --server-proxy: the splice reaches the real servers through this proxy */
+static char intercept_server_proxy_host[256];
+static int  intercept_server_proxy_port;
 static int  intercept_orig_dst_fd = -1;
 static int  intercept_config_fd = -1;
 static int  intercept_cgroup_fd = -1;
@@ -813,20 +816,43 @@ static int intercept_write_all(int fd, const char *data, size_t len)
  * Return:
  * The connected socket, -1 on failure.
  * */
+static int intercept_connect_via(const char *proxy_host, int proxy_port,
+				 const char *host, int port);
+
 static int intercept_open_tunnel(const char *host, int port)
+{
+	if (intercept_direct)
+		return intercept_dial(host, port);
+	return intercept_connect_via(intercept_upstream_host, intercept_upstream_port,
+				     host, port);
+}
+
+/*
+ * intercept_connect_via
+ *
+ * Description:
+ * A CONNECT tunnel to host:port through the HTTP proxy at proxy_host:port.
+ * The proxy resolves the host name, so a server only it can reach or resolve
+ * (a VPN, a split DNS) is reachable. The reply head is consumed exactly: any
+ * byte after it already belongs to the server and stays in the socket.
+ *
+ * Return:
+ * The connected socket, -1 on failure (logged).
+ * */
+static int intercept_connect_via(const char *proxy_host, int proxy_port,
+				 const char *host, int port)
 {
 	char request[1024];
 	char reply[INTERCEPT_CONNECT_REPLY];
-	size_t filled = 0;
+	char *eoh = NULL;
+	ssize_t got = 0;
 	int fd = -1, status = 0;
+	int tries = 0;
 
-	if (intercept_direct)
-		return intercept_dial(host, port);
-
-	fd = intercept_dial(intercept_upstream_host, intercept_upstream_port);
+	fd = intercept_dial(proxy_host, proxy_port);
 	if (fd < 0) {
-		log_error("[!] Cannot reach the proxy at %s:%d: %s", intercept_upstream_host,
-			  intercept_upstream_port, strerror(errno));
+		log_error("[!] Cannot reach the proxy at %s:%d: %s", proxy_host,
+			  proxy_port, strerror(errno));
 		return -1;
 	}
 
@@ -839,34 +865,67 @@ static int intercept_open_tunnel(const char *host, int port)
 		return -1;
 	}
 
-	/* The tunnel is established as soon as the status line says so: the
-	 * bytes after the blank line already belong to the server */
-	while (filled < sizeof(reply) - 1) {
-		ssize_t got = recv(fd, reply + filled, sizeof(reply) - 1 - filled, 0);
-
+	/* peek until the head is complete, then take exactly the head */
+	for (;;) {
+		got = recv(fd, reply, sizeof(reply) - 1, MSG_PEEK);
 		if (got <= 0)
 			break;
-		filled += (size_t)got;
-		reply[filled] = '\0';
-		if (strstr(reply, "\r\n\r\n"))
+		reply[got] = '\0';
+		eoh = strstr(reply, "\r\n\r\n");
+		if (eoh || (size_t)got >= sizeof(reply) - 1)
 			break;
+		/* more is on its way: wait for it rather than spin on the peek */
+		if (++tries > 2000) {
+			got = 0;
+			break;
+		}
+		usleep(5000);
 	}
+	if (got > 0 && eoh)
+		got = recv(fd, reply, (size_t)(eoh + 4 - reply), 0);
 
-	if (filled < 12 || strncmp(reply, "HTTP/1.", 7) != 0) {
-		log_error("[!] The proxy did not answer the CONNECT for %s:%d", host, port);
+	if (got < 12 || !eoh || strncmp(reply, "HTTP/1.", 7) != 0) {
+		log_error("[!] The proxy at %s:%d did not answer the CONNECT for %s:%d",
+			  proxy_host, proxy_port, host, port);
 		close(fd);
 		return -1;
 	}
 
 	status = atoi(reply + 9);
 	if (status != 200) {
-		log_error("[!] The proxy refused the tunnel to %s:%d (status %d)", host,
-			  port, status);
+		log_error("[!] The proxy at %s:%d refused the tunnel to %s:%d (status %d)",
+			  proxy_host, proxy_port, host, port, status);
 		close(fd);
 		return -1;
 	}
 
 	return fd;
+}
+
+int http_intercept_set_server_proxy(const char *spec)
+{
+	const char *colon = NULL;
+	char *end = NULL;
+	long value = 0;
+	size_t host_len = 0;
+
+	intercept_server_proxy_host[0] = '\0';
+	intercept_server_proxy_port = 0;
+	if (!spec || !spec[0])
+		return 0;
+	colon = strrchr(spec, ':');
+	if (!colon)
+		return -1;
+	host_len = (size_t)(colon - spec);
+	if (host_len == 0 || host_len >= sizeof(intercept_server_proxy_host))
+		return -1;
+	value = strtol(colon + 1, &end, 10);
+	if (!end || *end != '\0' || value <= 0 || value >= 65536)
+		return -1;
+	memcpy(intercept_server_proxy_host, spec, host_len);
+	intercept_server_proxy_host[host_len] = '\0';
+	intercept_server_proxy_port = (int)value;
+	return 0;
 }
 
 /*

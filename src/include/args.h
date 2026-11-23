@@ -29,6 +29,7 @@ struct arguments
 	int   splice_strict;
 	int   splice_hold_ms;
 	int   bridge_port;
+	char *server_proxy;
 	char *package;
 	int   uid;
 	int   no_block_quic;
@@ -185,6 +186,7 @@ static int parse_args(int argc, char **argv, struct arguments *args)
 		OPT_BOOLEAN( 0 , "http-chunks",     &args->http_chunks,     "-H: show the captured chunks live instead of reassembling messages", NULL, 0, 0),
 		OPT_STRING ( 0 , "tls-mode",        &args->tls_mode,        "-I: 'splice' (default) or 'mitm', where the proxy presents its own certificate to the app, which has to trust it", NULL, 0, 0),
 		OPT_STRING ( 0 , "proxy-ca",        &args->proxy_ca,        "-I mitm: proxy CA certificate to trust for the spawned process (PEM or DER); autodetected from the proxy when omitted", NULL, 0, 0),
+		OPT_STRING ( 0 , "server-proxy",    &args->server_proxy,    "-I splice: reach the real servers through this HTTP proxy at HOST:PORT (CONNECT by host name), for servers only that proxy can reach or resolve", NULL, 0, 0),
 		OPT_INTEGER( 0 , "bridge-port",     &args->bridge_port,     "-I: port the proxy uses as its upstream proxy (default: 8082)", NULL, 0, 0),
 		OPT_INTEGER( 0 , "intercept-port",  &args->intercept_port,  "-I: loopback port the redirected connections land on (default: a free one)", NULL, 0, 0),
 		OPT_STRING ( 0 , "intercept-ports", &args->intercept_ports, "-I: comma separated destination ports to intercept (default: every TCP port)", NULL, 0, 0),

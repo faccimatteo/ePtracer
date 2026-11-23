@@ -1080,6 +1080,7 @@ int main(int argc, char **argv)
 	args.splice_strict = false;
 	args.splice_hold_ms = 0;
 	args.bridge_port = 0;
+	args.server_proxy = "";
 	args.package = "";
 	args.uid = 0;
 	args.no_block_quic = false;
@@ -1109,6 +1110,11 @@ int main(int argc, char **argv)
 	}
 
 	/* --json: stdout becomes the event stream before anything is printed */
+	if (http_intercept_set_server_proxy(args.server_proxy) < 0) {
+		log_error("[!] Cannot parse --server-proxy '%s': HOST:PORT expected",
+			  args.server_proxy);
+		return 1;
+	}
 	if (args.json_body_max < 0) {
 		log_error("[!] --json-body-max must be 0 or more");
 		return 1;
