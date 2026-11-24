@@ -92,6 +92,28 @@ The authority is recovered from the bytes themselves, peeked before a single one
 
 ![Backtrace analysis architecture](eptracer_backtrace_analysis.png)
 
+Sampling runs at `--stack-freq` (999 per second and CPU by default; the old 10 kHz lost most
+samples on a phone, the symbolizer could not keep up). It answers *where the time goes*.
+Debugging a black box more often asks *which code did this*, and that is what the event
+triggered stacks answer (`tracers/stack_triggers.c`): the same `emit_stack()` helper takes the
+stack inside the program that sees the event, and the stack event carries a `trigger`:
+
+- **`--stack-on SYSCALLS`**: `stack_on_map` holds one byte per system call number. With `-S`
+  the check runs inside `sys_enter_multiplexer`, with the event's own timestamp, so the stack and
+  the `syscall` event share `tid` and `ts` (that is how the desktop app joins them); without `-S`
+  a program of its own, `stack_on_syscall`, does it. The number is looked up before the target
+  is, a cheap test most system calls of the system fail.
+- **`signals`**: `signal/signal_generate`, when the target raises a fault signal (SIGSEGV, SIGBUS,
+  SIGILL, SIGFPE, SIGTRAP, SIGABRT, SIGSYS). A fault is generated in the context of the faulting
+  thread, so the user stack is the one of the faulting instruction.
+- **`--stack-at FILE+OFFSET`**: a uprobe at that file offset, the form `-s` prints frames without
+  a symbol in, attached for every process and filtered to the target in BPF. A hit is matched
+  back to its probe by normalizing its first frame.
+
+Stacks share one perf buffer of 1 MiB per CPU, sized for the burst of `mprotect()` an app makes
+while starting, when the symbolizer still reads every library for the first time; lost stacks
+are counted and logged.
+
 Symbolization lives in `tracers/symbolize.c`, a thin layer over blazesym's C API that builds on
 its own, so `bench/test_symbolize.c` checks it against the real library:
 

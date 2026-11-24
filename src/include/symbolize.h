@@ -45,6 +45,7 @@ struct sym_frames {
 void symbolize_stack(const uint64_t *stack, size_t n, pid_t pid, struct sym_frames *f);
 void symbolize_release(struct sym_frames *f);
 
+int symbolize_file_offset(pid_t pid, uint64_t addr, char *path, size_t len, uint64_t *off);
 const char *symbolize_basename(const char *path);
 
 #endif

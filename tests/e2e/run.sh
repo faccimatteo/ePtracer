@@ -227,6 +227,33 @@ if want json; then
 	fi
 fi
 
+# ---------------------------------------------------------------- stacks on events
+# --stack-on: the stack of the file open, joined to its syscall event (same
+# tid and ts), and --stack-at alone (no -S/-s) keeps the tracer running
+if want stack-on; then
+	ep_run stack-on "cat /proc/self/status" -S --stack-on openat -F --json
+	if [ "$APP_RC" != 0 ]; then
+		result stack-on FAIL "app exit code $APP_RC"
+	elif out="$(python3 "$here/check_json.py" "$OUT/stack-on/events.ndjson" \
+		--expect stack:trigger.syscall=openat \
+		--expect syscall:args.filename=/proc/self/status 2>&1)" &&
+	     python3 - "$OUT/stack-on/events.ndjson" <<'PY'
+import json, sys
+ev = [json.loads(l) for l in open(sys.argv[1])]
+calls = {(e["tid"], e["ts"]) for e in ev if e["type"] == "syscall" and e["name"] == "openat"}
+stacks = [e for e in ev if e["type"] == "stack" and e.get("trigger", {}).get("syscall") == "openat"]
+if not any((s["tid"], s["ts"]) in calls for s in stacks):
+    sys.exit("no openat stack shares tid and ts with its syscall event")
+if not any(f.get("sym") for s in stacks for f in s["user"]):
+    sys.exit("no user frame of an openat stack has a symbol")
+PY
+	then
+		result stack-on PASS "$out"
+	else
+		result stack-on FAIL "$out"
+	fi
+fi
+
 # ---------------------------------------------------------------- cleartext
 if want http-clear; then
 	if have curl; then

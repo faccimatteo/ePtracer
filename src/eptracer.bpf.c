@@ -78,9 +78,12 @@ struct {
     __type(value, struct raw_syscall_t);
 } syscall_map SEC(".maps");
 
+/* 1 MiB, about 2000 events: an app starting makes thousands of system calls
+ * in its first second, and a full ring drops them (4 KiB, its old size, held
+ * nine) */
 struct {
     __uint(type, BPF_MAP_TYPE_RINGBUF);
-    __uint(max_entries, 4096);
+    __uint(max_entries, 1 << 20);
 } syscall_rb_map SEC(".maps");
 
 
@@ -293,47 +296,149 @@ int proc_setuid(void *ctx)
     return proc_uid_changed();
 }
 
+/* --stack-on / --stack-at: what triggers a stack besides sampling */
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __uint(max_entries, 1);
+    __type(key, __u32);
+    __type(value, __u32);
+} stack_cfg_map SEC(".maps");
+
+/* --stack-on: 1 at the number of each system call to take the stack of */
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __uint(max_entries, STACK_ON_MAX_NR);
+    __type(key, __u32);
+    __type(value, __u8);
+} stack_on_map SEC(".maps");
+
+static __always_inline __u32 stack_cfg(void)
+{
+    __u32 key = 0, *cfg = bpf_map_lookup_elem(&stack_cfg_map, &key);
+
+    return cfg ? *cfg : 0;
+}
+
+/*
+ * emit_stack
+ *
+ * Description:
+ * The kernel and user stacks of the current thread, sent to the stack tracer
+ * with what triggered them. ts is the event's own timestamp, so that a stack
+ * taken on a system call carries the timestamp of the syscall event it belongs
+ * to (that is how the two are joined).
+ */
+static __always_inline void emit_stack(void *ctx, __u32 pid, __u64 ts, __u32 trigger,
+                                       __u32 arg, __u64 arg2)
+{
+    __u32 key = 0;
+    struct stack_trace_t *data = bpf_map_lookup_elem(&stackdata_map, &key);
+
+    if (!data)
+        return;
+    data->pid = pid;
+    data->tid = (int)bpf_get_current_pid_tgid();
+    data->ts_ns = ts;
+    data->trigger = trigger;
+    data->trigger_arg = arg;
+    data->trigger_arg2 = arg2;
+    data->kern_stack_size = bpf_get_stack(ctx, data->kern_stack,
+                                          MAX_STACK_RAWTP * sizeof(__u64), 0);
+    data->user_stack_size = bpf_get_stack(ctx, data->user_stack,
+                                          MAX_STACK_RAWTP * sizeof(__u64), BPF_F_USER_STACK);
+    bpf_perf_event_output(ctx, &perfmap, BPF_F_CURRENT_CPU, data, sizeof(*data));
+}
+
 /* Stack traces analysis using perf events */
 SEC("perf_event")
 int get_stacktrace(void *ctx)
 {
-    int max_len = 0, max_buildid_len = 0, total_size = 0;
-    struct stack_trace_t *data = NULL;
-    char program_name[MAX_PROGRAM_STRING_LEN];
-    __u32 key = 0, pid = 0, tgid = 0, prog_cmp_res = 0, processed_char = 0;
-    __u64 pid_tgid = 0, pid_to_trace = 0;
+    __u32 pid = is_target_program();
 
-    data = bpf_map_lookup_elem(&stackdata_map, &key);
-    if (!data)
+    if (pid)
+        emit_stack(ctx, pid, bpf_ktime_get_boot_ns(), STACK_SAMPLE, 0, 0);
+    return 0;
+}
+
+/* --stack-on SYSCALLS: the number is looked up first, a cheap test that most
+ * system calls of the whole system fail, before the target is */
+static __always_inline void stack_on_syscall_at(void *ctx, long nr, __u32 pid, __u64 ts)
+{
+    __u32 key = (__u32)nr;
+    __u8 *on;
+
+    if (nr < 0 || nr >= STACK_ON_MAX_NR || !(stack_cfg() & STACK_ON_SYSCALLS))
+        return;
+    on = bpf_map_lookup_elem(&stack_on_map, &key);
+    if (on && *on)
+        emit_stack(ctx, pid, ts, STACK_SYSCALL, (__u32)nr, 0);
+}
+
+/* The same without -S: its own program on the system call entry */
+SEC("tracepoint/raw_syscalls/sys_enter")
+int stack_on_syscall(struct trace_event_raw_sys_enter *ctx)
+{
+    __u32 key = (__u32)ctx->id;
+    __u8 *on;
+    __u32 pid;
+
+    if (ctx->id < 0 || ctx->id >= STACK_ON_MAX_NR)
         return 0;
-     
+    on = bpf_map_lookup_elem(&stack_on_map, &key);
+    if (!on || !*on)
+        return 0;
     pid = is_target_program();
-    if (!pid)
-        return 0;
-    
-    max_len = MAX_STACK_RAWTP * sizeof(__u64);
-    max_buildid_len = MAX_STACK_RAWTP * sizeof(struct bpf_stack_build_id);
-    data->pid = pid;
-    data->tid = (int)bpf_get_current_pid_tgid();
-    data->ts_ns = bpf_ktime_get_boot_ns();
-    data->kern_stack_size = bpf_get_stack(
-				ctx, 
-				data->kern_stack,
-                max_len, 
-				0);
-    if (data->kern_stack_size < 0)
-        bpf_printk("bpf_get_stack: failed to get kernel stack");
+    if (pid)
+        emit_stack(ctx, pid, bpf_ktime_get_boot_ns(), STACK_SYSCALL, key, 0);
+    return 0;
+}
 
-    data->user_stack_size = bpf_get_stack(
-				ctx, 
-				data->user_stack,
-				max_len,
-                BPF_F_USER_STACK);
-    if (data->user_stack_size < 0)
-        bpf_printk("bpf_get_stack: failed to get user stack");
-    
-    bpf_perf_event_output(ctx, &perfmap, BPF_F_CURRENT_CPU, data, sizeof(*data));
- 
+/* signal/signal_generate, as laid out in its tracepoint format (stable ABI;
+ * not every vmlinux.h has the type) */
+struct ep_signal_generate {
+    __u64 common;
+    int sig;
+    int errno_;
+    int code;
+    char comm[16];
+    int pid;
+    int group;
+    int result;
+};
+
+/*
+ * --stack-on signals: a fault signal raised by the target, with the stack it
+ * was raised at. A fault (SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP on a
+ * breakpoint) is generated in the context of the faulting thread, so its user
+ * stack is the one of the faulting instruction; an abort() or a raise() is
+ * the target signalling itself. Crashes, anti-debugging traps, self-checks.
+ */
+SEC("tracepoint/signal/signal_generate")
+int stack_on_signal(struct ep_signal_generate *ctx)
+{
+    int sig = ctx->sig;
+    __u32 pid;
+
+    if (sig != 4 && sig != 5 && sig != 6 && sig != 7 && sig != 8 && sig != 11 && sig != 31)
+        return 0;
+    if (!(stack_cfg() & STACK_ON_SIGNALS))
+        return 0;
+    pid = is_target_program();
+    if (pid)
+        emit_stack(ctx, pid, bpf_ktime_get_boot_ns(), STACK_SIGNAL, (__u32)sig,
+                   ((__u64)(__u32)ctx->code << 32) | (__u32)ctx->pid);
+    return 0;
+}
+
+/* --stack-at FILE+OFFSET: attached by hand to each, every process mapping the
+ * file hits it, the target alone is kept */
+SEC("uprobe")
+int stack_at_probe(struct pt_regs *ctx)
+{
+    __u32 pid = is_target_program();
+
+    if (pid)
+        emit_stack(ctx, pid, bpf_ktime_get_boot_ns(), STACK_PROBE, 0, 0);
     return 0;
 }
 
@@ -345,7 +450,7 @@ int get_stacktrace(void *ctx)
  * arguments (a ring buffer slot is not zeroed, the unused ones would be
  * whatever was there before) */
 static __always_inline struct syscall_event_t *
-syscall_ev_reserve(struct trace_event_raw_sys_enter *ctx, int pid)
+syscall_ev_reserve(struct trace_event_raw_sys_enter *ctx, int pid, __u64 ts)
 {
     struct syscall_event_t *ev = bpf_ringbuf_reserve(&syscall_rb_map, sizeof(*ev), 0);
 
@@ -353,7 +458,7 @@ syscall_ev_reserve(struct trace_event_raw_sys_enter *ctx, int pid)
         return NULL;
     ev->pid = pid;
     ev->tid = (int)bpf_get_current_pid_tgid();
-    ev->ts_ns = bpf_ktime_get_boot_ns();
+    ev->ts_ns = ts;
     ev->args[0] = ctx->args[0];
     ev->args[1] = ctx->args[1];
     ev->args[2] = ctx->args[2];
@@ -371,13 +476,17 @@ int sys_enter_multiplexer(struct trace_event_raw_sys_enter *ctx)
 
     struct syscall_event_t *ev;
     long syscall_id = ctx->id;
+    /* one timestamp for the event and its stack (--stack-on) */
+    __u64 ts = bpf_ktime_get_boot_ns();
     long ret;
+
+    stack_on_syscall_at(ctx, syscall_id, pid, ts);
 
     switch (syscall_id) {
 
 #ifdef __NR_ptrace
         case __NR_ptrace:
-            ev = syscall_ev_reserve(ctx, pid);
+            ev = syscall_ev_reserve(ctx, pid, ts);
             if (!ev) return 0;
             ev->type = EVENT_PTRACE;
             ev->args[0] = ctx->args[0];
@@ -391,7 +500,7 @@ int sys_enter_multiplexer(struct trace_event_raw_sys_enter *ctx)
 
 #ifdef __NR_read
         case __NR_read:
-            ev = syscall_ev_reserve(ctx, pid);
+            ev = syscall_ev_reserve(ctx, pid, ts);
             if (!ev) return 0;
             ev->type = EVENT_READ;
             ev->pid = pid;
@@ -404,7 +513,7 @@ int sys_enter_multiplexer(struct trace_event_raw_sys_enter *ctx)
 
 #ifdef __NR_execve
         case __NR_execve:
-            ev = syscall_ev_reserve(ctx, pid);
+            ev = syscall_ev_reserve(ctx, pid, ts);
             if (!ev) return 0;
             ev->type = EVENT_EXECVE;
             ev->pid = pid;
@@ -422,7 +531,7 @@ int sys_enter_multiplexer(struct trace_event_raw_sys_enter *ctx)
 
 #ifdef __NR_fork
         case __NR_fork:
-            ev = syscall_ev_reserve(ctx, pid);
+            ev = syscall_ev_reserve(ctx, pid, ts);
             if (!ev) return 0;
             ev->type = EVENT_FORK;
             ev->pid = pid;
@@ -432,7 +541,7 @@ int sys_enter_multiplexer(struct trace_event_raw_sys_enter *ctx)
 
 #ifdef __NR_clone
         case __NR_clone:
-            ev = syscall_ev_reserve(ctx, pid);
+            ev = syscall_ev_reserve(ctx, pid, ts);
             if (!ev) return 0;
             ev->type = EVENT_CLONE;
             ev->pid = pid;
@@ -446,7 +555,7 @@ int sys_enter_multiplexer(struct trace_event_raw_sys_enter *ctx)
 
 #ifdef __NR_mprotect
         case __NR_mprotect:
-            ev = syscall_ev_reserve(ctx, pid);
+            ev = syscall_ev_reserve(ctx, pid, ts);
             if (!ev) return 0;
             ev->type = EVENT_MPROTECT;
             ev->pid = pid;
@@ -459,7 +568,7 @@ int sys_enter_multiplexer(struct trace_event_raw_sys_enter *ctx)
 
 #ifdef __NR_openat
         case __NR_openat:
-            ev = syscall_ev_reserve(ctx, pid);
+            ev = syscall_ev_reserve(ctx, pid, ts);
             if (!ev) return 0;
             ret = bpf_probe_read_user(ev->str1, MAX_BUF_SIZE, (void*)ctx->args[1]);
             if (ret < 0) {
@@ -493,7 +602,7 @@ int sys_enter_multiplexer(struct trace_event_raw_sys_enter *ctx)
 
 #ifdef __NR_mmap
         case __NR_mmap:
-            ev = syscall_ev_reserve(ctx, pid);
+            ev = syscall_ev_reserve(ctx, pid, ts);
             if (!ev) return 0;
             ev->type = EVENT_MMAP;
             ev->pid = pid;
@@ -509,7 +618,7 @@ int sys_enter_multiplexer(struct trace_event_raw_sys_enter *ctx)
 
 #ifdef __NR_write
         case __NR_write:
-            ev = syscall_ev_reserve(ctx, pid);
+            ev = syscall_ev_reserve(ctx, pid, ts);
             if (!ev) return 0;
             ev->type = EVENT_WRITE;
             ev->pid = pid;
@@ -522,7 +631,7 @@ int sys_enter_multiplexer(struct trace_event_raw_sys_enter *ctx)
 
 #ifdef __NR_chown
         case __NR_chown:
-            ev = syscall_ev_reserve(ctx, pid);
+            ev = syscall_ev_reserve(ctx, pid, ts);
             if (!ev) return 0;
             ret = bpf_probe_read_user(ev->str1, MAX_BUF_SIZE, (void*)ctx->args[0]);
             if (ret < 0) {
@@ -540,7 +649,7 @@ int sys_enter_multiplexer(struct trace_event_raw_sys_enter *ctx)
 
 #ifdef __NR_mount
         case __NR_mount:
-            ev = syscall_ev_reserve(ctx, pid);
+            ev = syscall_ev_reserve(ctx, pid, ts);
             if (!ev) return 0;
             bpf_probe_read_user(ev->str1, MAX_BUF_SIZE, (void*)ctx->args[0]);
             bpf_probe_read_user(ev->str2, MAX_BUF_SIZE, (void*)ctx->args[1]);
@@ -560,7 +669,7 @@ int sys_enter_multiplexer(struct trace_event_raw_sys_enter *ctx)
 #ifdef __NR_umount
         case __NR_umount:
 #endif
-            ev = syscall_ev_reserve(ctx, pid);
+            ev = syscall_ev_reserve(ctx, pid, ts);
             if (!ev) return 0;
             ret = bpf_probe_read_user(ev->str1, MAX_BUF_SIZE, (void*)ctx->args[0]);
             if (ret < 0) {
@@ -586,7 +695,7 @@ int sys_enter_multiplexer(struct trace_event_raw_sys_enter *ctx)
                     break;
             #endif
 
-            ev = syscall_ev_reserve(ctx, pid);
+            ev = syscall_ev_reserve(ctx, pid, ts);
             if (!ev) return 0;
             ev->type = EVENT_IOCTL;
             ev->pid = pid;
@@ -600,7 +709,7 @@ int sys_enter_multiplexer(struct trace_event_raw_sys_enter *ctx)
 
 #ifdef __NR_setuid
         case __NR_setuid:
-            ev = syscall_ev_reserve(ctx, pid);
+            ev = syscall_ev_reserve(ctx, pid, ts);
             if (!ev) return 0;
             ev->type = EVENT_SETUID;
             ev->pid = pid;
@@ -611,7 +720,7 @@ int sys_enter_multiplexer(struct trace_event_raw_sys_enter *ctx)
 
 #ifdef __NR_setgid
         case __NR_setgid:
-            ev = syscall_ev_reserve(ctx, pid);
+            ev = syscall_ev_reserve(ctx, pid, ts);
             if (!ev) return 0;
             ev->type = EVENT_SETGID;
             ev->pid = pid;
@@ -622,7 +731,7 @@ int sys_enter_multiplexer(struct trace_event_raw_sys_enter *ctx)
 
 #ifdef __NR_capset
         case __NR_capset:
-            ev = syscall_ev_reserve(ctx, pid);
+            ev = syscall_ev_reserve(ctx, pid, ts);
             if (!ev) return 0;
             ev->type = EVENT_CAPSET;
             ev->pid = pid;
@@ -634,7 +743,7 @@ int sys_enter_multiplexer(struct trace_event_raw_sys_enter *ctx)
 
 #ifdef __NR_prctl
         case __NR_prctl:
-            ev = syscall_ev_reserve(ctx, pid);
+            ev = syscall_ev_reserve(ctx, pid, ts);
             if (!ev) return 0;
             ev->type = EVENT_PRCTL;
             ev->pid = pid;
@@ -649,7 +758,7 @@ int sys_enter_multiplexer(struct trace_event_raw_sys_enter *ctx)
 
 #ifdef __NR_keyctl
         case __NR_keyctl:
-            ev = syscall_ev_reserve(ctx, pid);
+            ev = syscall_ev_reserve(ctx, pid, ts);
             if (!ev) return 0;
             ev->type = EVENT_KEYCTL;
             ev->pid = pid;

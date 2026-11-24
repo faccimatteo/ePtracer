@@ -70,8 +70,19 @@ static int write_sysctl(const char *path, const char *val)
  * 1 when a copy is in use, 0 when not needed, -1 when it could not be made
  * (kernel frames then stay unnamed).
  */
+/* whatever path the process leaves by (a return from main included), the
+ * copy goes; only a SIGKILL leaves it behind */
+static void kallsyms_copy_unlink(void)
+{
+	if (kallsyms_copy[0]) {
+		unlink(kallsyms_copy);
+		kallsyms_copy[0] = '\0';
+	}
+}
+
 int symbolize_kallsyms_snapshot(void)
 {
+	static int registered;
 	const char *knob = "/proc/sys/kernel/kptr_restrict";
 	const char *dir = getenv("TMPDIR");
 	char saved[16] = {0}, buf[65536];
@@ -98,6 +109,8 @@ int symbolize_kallsyms_snapshot(void)
 		kallsyms_copy[0] = '\0';
 		return -1;
 	}
+	if (!registered && atexit(kallsyms_copy_unlink) == 0)
+		registered = 1;
 	if (write_sysctl(knob, "1") < 0)
 		goto done;
 	in = open("/proc/kallsyms", O_RDONLY | O_CLOEXEC);
@@ -145,10 +158,7 @@ int symbolize_init(void)
 
 void symbolize_fini(void)
 {
-	if (kallsyms_copy[0]) {
-		unlink(kallsyms_copy);
-		kallsyms_copy[0] = '\0';
-	}
+	kallsyms_copy_unlink();
 	blaze_normalizer_free(normalizer);
 	normalizer = NULL;
 	blaze_symbolizer_free(symbolizer);
@@ -307,6 +317,41 @@ void symbolize_release(struct sym_frames *f)
 	f->nres = 0;
 	blaze_user_output_free(f->norm);
 	f->norm = NULL;
+}
+
+/*
+ * symbolize_file_offset
+ *
+ * Description:
+ * The file a user address is in, and its offset in that file, whether the
+ * address has a symbol or not: what a --stack-at probe is identified by.
+ *
+ * Return:
+ * 0, or -1 when the address is in no file.
+ */
+int symbolize_file_offset(pid_t pid, uint64_t addr, char *path, size_t len, uint64_t *off)
+{
+	struct blaze_normalized_user_output *out;
+	int ret = -1;
+
+	if (!normalizer || !pid)
+		return -1;
+	out = blaze_normalize_user_addrs(normalizer, (uint32_t)pid, &addr, 1);
+	if (!out)
+		return -1;
+	if (out->output_cnt == 1 && out->outputs[0].meta_idx < out->meta_cnt) {
+		const struct blaze_user_meta *m = &out->metas[out->outputs[0].meta_idx];
+		const char *p = m->kind == BLAZE_USER_META_KIND_ELF ? m->variant.elf.path :
+				m->kind == BLAZE_USER_META_KIND_APK ? m->variant.apk.path : NULL;
+
+		if (p) {
+			snprintf(path, len, "%s", p);
+			*off = out->outputs[0].output;
+			ret = 0;
+		}
+	}
+	blaze_user_output_free(out);
+	return ret;
 }
 
 /* the last path component, for the text output */

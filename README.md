@@ -29,6 +29,7 @@ One static binary per architecture, root only, nothing to install on the target.
 | --- | --- | --- |
 | Syscall tracing | `-S` | Every syscall of the process, with decoded arguments |
 | Stack sampling | `-s` | User and kernel frames, symbolized |
+| Stacks on events | `--stack-on`, `--stack-at` | Which code made a syscall (`openat`, `mprotect`, `ptrace`…), raised a fault signal, or ran a given offset of a stripped library |
 | HTTP/HTTPS decoding | `-H` | Read inside the process, so certificate pinning does not apply. HTTP/1.x and HTTP/2 messages come out whole, byte for byte |
 | Real interception | `-I` | The proxy can stall, edit and drop requests. The app keeps its real TLS session (pinning holds) and ePtracer decrypts it with the app's own keys: no CA, no proxy settings, no iptables. HTTP/1.1, HTTP/2 and WebSocket; each request reaches the server at most once |
 | Android apps by package | `-a` | The whole app, started now or later, including TLS libraries loaded at run time or shipped inside the APK |
@@ -97,6 +98,22 @@ sudo ./eptracer -P 4242 -S            # syscalls
 sudo ./eptracer -P 4242 -s            # stack samples
 sudo ./eptracer -p ./run.sh -S -F     # a script and every process it starts
 ```
+
+Sampling shows where the time goes. To know **which code did something**, take the stack at the
+event itself:
+
+```sh
+# the stack of every file open, memory made executable, ptrace, and fault signal
+sudo ./eptracer -P 4242 -S --stack-on openat,mprotect,ptrace,signals
+# the stack each time this code runs: a frame -s printed as "<no-symbol> libguard.so+0x1a2f0"
+sudo ./eptracer -a com.example.app --stack-at /data/app/.../lib/arm64/libguard.so+0x1a2f0
+```
+
+With `-S` and `--json`, a stack taken on a system call carries the `tid` and timestamp of its
+`syscall` event. `signals` covers SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP, SIGABRT and SIGSYS
+raised by the target, a crash or a debugger check (ART uses SIGSEGV for its implicit null
+checks: those show up too). `--stack-freq` sets the sampling rate of `-s` (999 per second and
+CPU by default).
 
 ### Reading HTTP/HTTPS traffic (`-H`)
 
@@ -242,6 +259,11 @@ Target (one of)
 What to trace (any combination)
     -S, --show-syscall        system calls
     -s, --show-stacktrace     stack traces
+    --stack-on=<str>          stack of the target at each of these system calls (comma separated
+                              names, e.g. openat,mprotect,ptrace) and, with 'signals', at each
+                              fault signal it raises (SIGSEGV, SIGTRAP, SIGABRT...)
+    --stack-at=<str>          stack of the target at each call of FILE+OFFSET (comma separated),
+                              the form -s prints frames without a symbol in
     -H, --show-http           HTTP traffic, TLS included, printed here with bodies decoded
     -I, --intercept=<str>     HTTP traffic through a proxy (Burp, Caido) at HOST:PORT or PORT,
                               bare -I: 127.0.0.1:8080. TLS spliced: pinning holds, no CA to trust
@@ -275,6 +297,7 @@ Advanced
     --no-block-quic           -I splice: let the target's UDP/443 (QUIC) through, uncaptured
     --splice-strict           -I splice: close what the proxy could not see (no key, TLS 1.2, not HTTP)
     --splice-hold-ms=<int>    -I splice: how long a client record waits for its key (default: 200)
+    --stack-freq=<int>        -s: samples per second on each CPU (default: 999)
 ```
 
 ## How it works
@@ -289,7 +312,9 @@ pushes them to a ring buffer, which `tracers/syscall.c` decodes:
 
 ![Syscall analysis architecture](docs/eptracer_syscall_analysis.png)
 
-**Stack traces.** A `perf_event` program samples the target with `bpf_get_stack()`, and
+**Stack traces.** A `perf_event` program samples the target with `bpf_get_stack()` (the same
+call takes the stack on `raw_syscalls/sys_enter`, `signal/signal_generate` and uprobes for
+`--stack-on`/`--stack-at`), and
 `tracers/stacktrace.c` symbolizes the frames with blazesym (Android MiniDebugInfo and kernel
 frames included; frames without a symbol show their file and offset, see
 [internals](docs/internals.md)):

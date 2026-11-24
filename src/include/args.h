@@ -38,6 +38,9 @@ struct arguments
 	int   check;
 	int   json;
 	int   json_body_max;
+	char *stack_on;
+	char *stack_at;
+	int   stack_freq;
 };
 
 static const char *const eptracer_usages[] = {
@@ -54,10 +57,17 @@ static const char eptracer_epilog[] =
 	"    eptracer -a com.example.app -H       its HTTP traffic, TLS included, printed here\n"
 	"    eptracer -a com.example.app -I       its HTTP traffic in the proxy at 127.0.0.1:8080\n"
 	"                                         (Burp/Caido: upstream proxy 127.0.0.1:8082)\n"
-	"    eptracer -a com.example.app -I -S -s all of it at once";
+	"    eptracer -a com.example.app -I -S -s all of it at once\n"
+	"    eptracer -a com.example.app -S --stack-on openat,ptrace,signals\n"
+	"                                         which code opens files, calls ptrace, crashes";
 
 /* The options after this group are listed by --help-all only */
 static const char eptracer_advanced_group[] = "Advanced";
+
+/* -s sampling rate: plenty for a flame graph, and what the symbolizer keeps
+ * up with on a phone (10 kHz, the old value, lost most of the samples) */
+#define EPTRACER_DEFAULT_STACK_FREQ 999
+#define EPTRACER_DEFAULT_STACK_FREQ_STR "999"
 
 /* Default proxy of a bare -I */
 #define EPTRACER_DEFAULT_PROXY "127.0.0.1:8080"
@@ -168,6 +178,8 @@ static int parse_args(int argc, char **argv, struct arguments *args)
 		OPT_BOOLEAN('S', "show-syscall",    &args->show_syscall,    "system calls",                  NULL, 0, 0),
 		OPT_BOOLEAN('s', "show-stacktrace", &args->show_stacktrace, "stack traces",                  NULL, 0, 0),
 		OPT_BOOLEAN('H', "show-http",       &args->show_http,       "HTTP traffic, TLS included, printed here with bodies decoded", NULL, 0, 0),
+		OPT_STRING ( 0 , "stack-on",        &args->stack_on,        "stack of the target at each of these system calls (comma separated names, e.g. openat,mprotect,ptrace) and, with 'signals', at each fault signal it raises (SIGSEGV, SIGTRAP, SIGABRT...)", NULL, 0, 0),
+		OPT_STRING ( 0 , "stack-at",        &args->stack_at,        "stack of the target at each call of FILE+OFFSET (comma separated), the form -s prints frames without a symbol in: /system/lib64/libfoo.so+0x1234", NULL, 0, 0),
 		OPT_STRING ('I', "intercept",       &args->intercept,       "HTTP traffic through a proxy (Burp, Caido) at HOST:PORT or PORT, bare -I: " EPTRACER_DEFAULT_PROXY ". TLS spliced: pinning holds, no CA to trust", NULL, 0, 0),
 
 		OPT_GROUP("Output"),
@@ -194,6 +206,7 @@ static int parse_args(int argc, char **argv, struct arguments *args)
 		OPT_BOOLEAN( 0 , "no-block-quic",   &args->no_block_quic,   "-I splice: do not refuse the target's UDP/443 (leave QUIC/HTTP3 flowing, uncaptured)", NULL, 0, 0),
 		OPT_BOOLEAN( 0 , "splice-strict",   &args->splice_strict,   "-I splice: close a connection rather than let through anything the proxy could not see (no key, TLS 1.2, not HTTP)", NULL, 0, 0),
 		OPT_INTEGER( 0 , "splice-hold-ms",  &args->splice_hold_ms,  "-I splice: how long a client record waits for its key (default: 200)", NULL, 0, 0),
+		OPT_INTEGER( 0 , "stack-freq",      &args->stack_freq,      "-s: samples per second on each CPU (default: " EPTRACER_DEFAULT_STACK_FREQ_STR ")", NULL, 0, 0),
 		OPT_INTEGER( 0 , "json-body-max",   &args->json_body_max,   "--json: HTTP bodies are cut at this many bytes, \"truncated\":true (default: 1048576)", NULL, 0, 0),
 		OPT_END(),
 	};

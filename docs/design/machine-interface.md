@@ -68,9 +68,15 @@ logs), `nothing_to_trace`, `check`, `error` (with `error`, the last error logged
 string, `addr` as a `"0x..."` string, `flags` int), plus `raw`, the six raw arguments. It
 covers the same set of syscalls `-S` traces today.
 
-**`stack`**: `pid`, `cpu`, `kernel` and `user`, both lists of frames
-`{"addr":"0x...","sym":"name","off":"0x..","file":"...","line":N,"inlined":[...]}`.
-Unresolved frames keep only `addr`.
+**`stack`**: `pid`, `tid`, `cpu`, `kernel` and `user`, both lists of frames
+`{"addr":"0x...","sym":"name","off":"0x..","module":"/path","file":"...","line":N,"inlined":[...]}`.
+A frame without a symbol has `module` and `module_off` (its file and the offset in it) when it
+is in a file, only `addr` otherwise. A stack taken on an event rather than sampled has a
+`trigger`: `{"kind":"syscall","syscall":"openat","nr":56}` (`--stack-on`; same `tid` and `ts`
+as the `syscall` event, when `-S` emits one for that call),
+`{"kind":"signal","signal":"SIGSEGV","sig":11,"code":1,"to":PID}` (`--stack-on signals`) or
+`{"kind":"probe","at":"/path/lib.so+0x1234"}` (`--stack-at`). `session.start` then has
+`"stack":{"freq":N,"on":"...","at":"..."}`.
 
 **`http.message`**: one per reassembled HTTP/1.x or HTTP/2 message, from `-H`.
 

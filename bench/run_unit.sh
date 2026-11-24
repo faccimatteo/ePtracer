@@ -27,6 +27,10 @@ $cc "$here/test_json_out.c" "$t/json_out.c" -lpthread -o "$out/test_json_out"
 echo "== json_out =="
 "$out/test_json_out"
 
+$cc -Wno-unused-function "$here/test_stack_triggers.c" -o "$out/test_stack_triggers"
+echo "== stack_triggers =="
+"$out/test_stack_triggers"
+
 # against the blazesym library the tracer links (make builds it): the check
 # to run after moving the submodule
 blz="$root/blazesym/target/release/libblazesym_c.a"

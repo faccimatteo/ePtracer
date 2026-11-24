@@ -44,6 +44,7 @@ static int drop_to_target_user(void);
 #include "tracers/json_out.c"
 #include "tracers/syscall.c"
 #include "tracers/symbolize.c"
+#include "tracers/stack_triggers.c"
 #include "tracers/stacktrace.c"
 #include "tracers/proc_events.c"
 #include "tracers/http.c"
@@ -88,6 +89,7 @@ void cleanup()
 	/* Drops the temporary CA bundle exported for the spawned process */
 	http_ca_cleanup();
 
+	stack_at_detach();
 	if (skel) {
 		eptracer_bpf__destroy(skel);
 		skel = NULL;
@@ -292,7 +294,7 @@ static void json_session_start(int splice)
 	json_arr_begin(&e, "modes");
 	if (args.show_syscall)
 		json_str(&e, NULL, "syscall");
-	if (args.show_stacktrace)
+	if (args.show_stacktrace || stack_on_flags || stack_probe_cnt)
 		json_str(&e, NULL, "stack");
 	if (args.show_http)
 		json_str(&e, NULL, "http");
@@ -306,6 +308,15 @@ static void json_session_start(int splice)
 		if (splice)
 			json_int(&e, "bridge_port",
 				 args.bridge_port > 0 ? args.bridge_port : SPLICE_DEFAULT_BRIDGE_PORT);
+		json_obj_end(&e);
+	}
+	if (args.show_stacktrace || stack_on_flags || stack_probe_cnt) {
+		json_obj_begin(&e, "stack");
+		json_int(&e, "freq", args.show_stacktrace ? args.stack_freq : 0);
+		if (args.stack_on && *args.stack_on)
+			json_str(&e, "on", args.stack_on);
+		if (args.stack_at && *args.stack_at)
+			json_str(&e, "at", args.stack_at);
 		json_obj_end(&e);
 	}
 	json_int(&e, "tracer_pid", getpid());
@@ -816,6 +827,13 @@ static void select_bpf_programs(struct eptracer_bpf *s, struct arguments *a, int
 	}
 	if (!a->show_stacktrace)
 		bpf_program__set_autoload(s->progs.get_stacktrace, false);
+	/* --stack-on system calls ride on the -S program when it runs */
+	if (!(stack_on_flags & STACK_ON_SYSCALLS) || a->show_syscall)
+		bpf_program__set_autoload(s->progs.stack_on_syscall, false);
+	if (!(stack_on_flags & STACK_ON_SIGNALS))
+		bpf_program__set_autoload(s->progs.stack_on_signal, false);
+	if (!stack_probe_cnt)
+		bpf_program__set_autoload(s->progs.stack_at_probe, false);
 	if (!a->show_syscall)
 		bpf_program__set_autoload(s->progs.sys_enter_multiplexer, false);
 	/* process.* events are for --json alone */
@@ -1088,6 +1106,9 @@ int main(int argc, char **argv)
 	args.keep_connections = false;
 	args.verbose = false;
 	args.check = false;
+	args.stack_on = "";
+	args.stack_at = "";
+	args.stack_freq = 0;
 	
 	/* Getting number of online cpus */
 	err = parse_cpu_mask_file(online_cpus_file, &online_mask, &num_online_cpus);
@@ -1122,6 +1143,15 @@ int main(int argc, char **argv)
 	}
 	if (args.json_body_max)
 		json_set_body_max((size_t)args.json_body_max);
+	if (args.stack_freq < 0 || args.stack_freq > 100000) {
+		log_error("[!] --stack-freq: 1 to 100000 samples per second");
+		return 1;
+	}
+	if (!args.stack_freq)
+		args.stack_freq = EPTRACER_DEFAULT_STACK_FREQ;
+	stack_on_flags = stack_on_parse(args.stack_on, stack_on_nrs);
+	if (stack_on_flags < 0 || stack_at_parse(args.stack_at) < 0)
+		return 1;
 	if (args.json && json_start() < 0) {
 		log_error("[!] Cannot set up the JSON event stream on stdout");
 		return 1;
@@ -1185,6 +1215,11 @@ int main(int argc, char **argv)
 	}		
 	log_debug("[+] BFP program correctly loaded");
 	disable_http_autoattach(skel);
+	if (stack_on_apply(skel) < 0) {
+		log_error("[!] Cannot set up --stack-on");
+		cleanup();
+		return 1;
+	}
 
 	/* Trust the proxy CA for the process we are about to spawn, before the fork
 	 * so the child inherits it. Only for a spawned process (-p): the trust is
@@ -1244,6 +1279,10 @@ int main(int argc, char **argv)
 	}
 
 	log_debug("[+] Successfully attached to BFP program");
+	if (stack_at_attach(skel) < 0) {
+		cleanup();
+		return 1;
+	}
 
 	/* Child processes have a TGID of their own: they are only traced when
 	 * asked for, and seeded once the fork tracepoint is already running */
@@ -1288,7 +1327,8 @@ int main(int argc, char **argv)
 		log_error("[!] Failed to get file descriptor from stdio stream.");
 	}	
 
-	if (args.show_stacktrace) {
+	if (args.show_stacktrace || stack_on_flags || stack_probe_cnt) {
+        stack_thread_arguments.sample_freq = args.show_stacktrace ? args.stack_freq : 0;
         stack_thread_arguments.online_mask = online_mask;
 	    stack_thread_arguments.num_cpus = num_cpus;
 	    stack_thread_arguments.num_online_cpus = num_online_cpus;
@@ -1402,7 +1442,8 @@ int main(int argc, char **argv)
 			ca_preseed_nss(args.intercept, args.proxy_ca, args.program);
 	}
 
-	if (!args.show_stacktrace && !args.show_syscall && !args.show_http &&
+	if (!args.show_stacktrace && !stack_on_flags && !stack_probe_cnt &&
+	    !args.show_syscall && !args.show_http &&
 	    (!args.intercept || strlen(args.intercept) == 0)) {
 		log_info("[?] ePtracer is not tracing any event. To trace events, take a look at the usage using --help");
 		json_stop_reason = "nothing_to_trace";
