@@ -31,11 +31,25 @@ export interface Frame {
   inlined?: { sym: string; file?: string; line?: number }[]
 }
 
+// Why a stack was taken, when not by sampling (--stack-on, --stack-at). A
+// stack on a system call has the timestamp and tid of its syscall event.
+export interface StackTrigger {
+  kind: 'syscall' | 'signal' | 'probe'
+  syscall?: string
+  nr?: number
+  signal?: string
+  sig?: number
+  code?: number
+  to?: number // the pid the signal went to
+  at?: string // the --stack-at probe, FILE+OFFSET
+}
+
 export interface StackEvent extends Envelope {
   type: 'stack'
   pid: number
   tid: number
   cpu: number
+  trigger?: StackTrigger
   kernel: Frame[]
   user: Frame[]
 }
@@ -117,6 +131,7 @@ export interface Options {
   syscalls: boolean
   stacks: boolean
   followForks: boolean
+  stackOn: string // --stack-on, '' for none
 }
 
 export interface End {
@@ -163,6 +178,7 @@ export interface AndroidOptions {
   package: string
   syscalls: boolean
   stacks: boolean
+  stackOn: string
   intercept: boolean
   proxy: string
   serverProxy: string
@@ -185,6 +201,6 @@ export interface SessionMeta {
   kind: 'local' | 'android' | 'recording'
   label: string
   syscalls: boolean
-  stacks: boolean
+  stacks: boolean // a Stacks tab: sampled, or taken on events
   intercept: boolean
 }

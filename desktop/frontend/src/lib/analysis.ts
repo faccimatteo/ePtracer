@@ -1,7 +1,7 @@
 // The analysis behind the views, as plain functions over events: no Svelte,
 // so it is tested on its own (analysis.test.ts).
-import { stackNames } from './format'
-import type { Frame, LogEvent, SyscallEvent } from './types'
+import { stackNames, triggerLabel } from './format'
+import type { Frame, LogEvent, StackEvent, SyscallEvent } from './types'
 
 export interface FuncStat {
   name: string
@@ -156,3 +156,38 @@ export function aggregate(
   s.pids.add(pid)
 }
 
+
+/** The stacks taken on one kind of event, from one code path */
+export interface OriginStat {
+  key: string
+  label: string // triggerLabel
+  names: string[] // user frames, innermost first (stackNames)
+  count: number
+  pids: Set<number>
+  first: number
+  last: number
+  sample: StackEvent // the latest one, for its frames
+}
+
+/**
+ * Event-triggered stacks (--stack-on, --stack-at), grouped by what triggered
+ * them and the user code path they came from: "openat, from these 3 places".
+ * They are no measure of time, so they stay out of the flame graph.
+ */
+export function addOrigin(origins: Map<string, OriginStat>, ev: StackEvent) {
+  if (!ev.trigger) return
+  const label = triggerLabel(ev.trigger)
+  const names = stackNames(ev.user ?? [])
+  const key = label + '\n' + names.join('\n')
+  let o = origins.get(key)
+  if (!o) origins.set(key, (o = { key, label, names, count: 0, pids: new Set(), first: ev.ts, last: ev.ts, sample: ev }))
+  o.count++
+  o.pids.add(ev.pid)
+  o.last = ev.ts
+  o.sample = ev
+}
+
+/** The key joining a syscall event and the stack taken on it */
+export function eventKey(tid: number, ts: number): string {
+  return `${tid}:${ts}`
+}

@@ -2,6 +2,7 @@
   import { onMount } from 'svelte'
   import { backend } from '../lib/backend'
   import { session } from '../lib/session.svelte'
+  import { DEFAULT_STACK_ON } from '../lib/format'
   import type { AndroidDevice, AndroidInfo, AndroidPackage } from '../lib/types'
 
   // the last proxy settings, so they need typing once (this viewer only)
@@ -31,6 +32,8 @@
 
   let syscalls = $state((saved.syscalls as boolean) ?? false)
   let stacks = $state((saved.stacks as boolean) ?? false)
+  let onEvents = $state((saved.onEvents as boolean) ?? false)
+  let stackOn = $state((saved.stackOn as string) || DEFAULT_STACK_ON)
   let intercept = $state((saved.intercept as boolean) ?? true)
   let proxy = $state((saved.proxy as string) ?? '127.0.0.1:8080')
   let serverProxy = $state((saved.serverProxy as string) ?? '')
@@ -120,14 +123,14 @@
   const local = (ep: string) => /^(127\.|localhost:|\[::1\])/.test(ep.trim())
 
   const canStart = $derived(
-    ready && !!pkg && (syscalls || stacks || intercept) && proxyOk && serverProxyOk,
+    ready && !!pkg && (syscalls || stacks || onEvents || intercept) && proxyOk && serverProxyOk,
   )
 
   function start() {
     try {
       localStorage.setItem(
         SAVED,
-        JSON.stringify({ serial, pkg, syscalls, stacks, intercept, proxy, serverProxy: advanced ? serverProxy : '' }),
+        JSON.stringify({ serial, pkg, syscalls, stacks, onEvents, stackOn, intercept, proxy, serverProxy: advanced ? serverProxy : '' }),
       )
     } catch {}
     const dev = devices.find((d) => d.serial === serial)
@@ -137,6 +140,7 @@
         package: pkg,
         syscalls,
         stacks,
+        stackOn: onEvents ? stackOn.trim() : '',
         intercept,
         proxy: proxy.trim(),
         serverProxy: advanced ? serverProxy.trim() : '',
@@ -268,6 +272,16 @@
         <input type="checkbox" bind:checked={stacks} />
         <div><b>Stack traces</b><span class="muted">sampled call stacks of the app's native code and the kernel</span></div>
       </label>
+      <label class="mode">
+        <input type="checkbox" bind:checked={onEvents} />
+        <div>
+          <b>Who did it</b>
+          <span class="muted">the stack at each file open, program run, memory made executable, ptrace, connection and crash (root and debugger checks, unpacking)</span>
+          {#if onEvents}
+            <input class="mono events" type="text" bind:value={stackOn} title="system calls by name, and 'signals' for the fault signals" />
+          {/if}
+        </div>
+      </label>
     </div>
 
     {#if intercept}
@@ -305,6 +319,7 @@
 </div>
 
 <style>
+  .events { margin-top: 6px; width: 100%; font-size: 12px; }
   .setup {
     display: grid;
     grid-template-rows: auto 1fr auto;

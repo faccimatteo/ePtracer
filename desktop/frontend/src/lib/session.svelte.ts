@@ -18,16 +18,19 @@ import type {
   SyscallEvent,
 } from './types'
 import {
+  addOrigin,
   aggregate,
+  eventKey,
   newSummary,
   summarize,
   trafficKind,
   trafficText,
   type FuncStat,
+  type OriginStat,
   type StackStat,
   type TrafficRow,
 } from './analysis'
-export type { FileStat, FuncStat, Notable, StackStat, Summary, TrafficKind, TrafficRow } from './analysis'
+export type { FileStat, FuncStat, Notable, OriginStat, StackStat, Summary, TrafficKind, TrafficRow } from './analysis'
 
 export const MAX_SYSCALLS = 200_000
 export const MAX_STACKS = 20_000
@@ -66,6 +69,11 @@ class Session {
   sum = newSummary()
   stacks: StackEvent[] = []
   stackTotal = 0
+  sampleTotal = 0 // the sampled ones (-s), the rest were taken on events
+  // stacks taken on events (--stack-on): grouped, and by syscall event
+  origins = new Map<string, OriginStat>()
+  originTotal = 0
+  stackOf = new Map<string, StackEvent>()
   userFuncs = new Map<string, FuncStat>()
   kernelFuncs = new Map<string, FuncStat>()
   userStacks = new Map<string, StackStat>()
@@ -95,6 +103,10 @@ class Session {
     this.sum = newSummary()
     this.stacks = []
     this.stackTotal = 0
+    this.sampleTotal = 0
+    this.origins = new Map()
+    this.originTotal = 0
+    this.stackOf = new Map()
     this.userFuncs = new Map()
     this.kernelFuncs = new Map()
     this.userStacks = new Map()
@@ -120,7 +132,7 @@ class Session {
         kind: 'local',
         label: o.target === 'pid' ? `PID ${o.pid}` : [o.program, ...o.args].join(' '),
         syscalls: o.syscalls,
-        stacks: o.stacks,
+        stacks: o.stacks || !!o.stackOn,
         intercept: false,
       },
       'authorizing',
@@ -137,7 +149,7 @@ class Session {
         kind: 'android',
         label: `${o.package} · ${deviceLabel}`,
         syscalls: o.syscalls,
-        stacks: o.stacks,
+        stacks: o.stacks || !!o.stackOn,
         intercept: o.intercept,
       },
       'starting',
@@ -267,6 +279,20 @@ class Session {
 
   private addStack(ev: StackEvent) {
     this.stackTotal++
+    if (ev.trigger) {
+      this.originTotal++
+      addOrigin(this.origins, ev)
+      if (ev.trigger.kind === 'syscall') {
+        this.stackOf.set(eventKey(ev.tid, ev.ts), ev)
+        // the oldest go first (a Map keeps insertion order)
+        if (this.stackOf.size > MAX_STACKS) {
+          const it = this.stackOf.keys()
+          for (let i = 0; i < 1000; i++) this.stackOf.delete(it.next().value as string)
+        }
+      }
+      return
+    }
+    this.sampleTotal++
     this.stacks.push(ev)
     if (this.stacks.length > MAX_STACKS) this.stacks.splice(0, this.stacks.length - MAX_STACKS + 1000)
     aggregate(ev.user ?? [], ev.pid, this.userFuncs, this.userStacks)

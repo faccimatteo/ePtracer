@@ -50,7 +50,12 @@ func TestArgv(t *testing.T) {
 	if got, _ := o.Argv(); strings.Join(got, " ") != "-a com.x.y -S -s -I 127.0.0.1:8080 --json" {
 		t.Fatalf("default proxy: %q", got)
 	}
+	o = Options{Package: "com.x.y", StackOn: " openat, Signals ,"}
+	if got, _ := o.Argv(); strings.Join(got, " ") != "-a com.x.y --stack-on openat,signals --json" {
+		t.Fatalf("stacks on events alone: %q", got)
+	}
 	bad := []Options{
+		{Package: "com.x.y", StackOn: "openat;reboot"},               // not a list
 		{Package: "com.x.y"},                                         // nothing to trace
 		{Package: "com.x.y; reboot", Syscalls: true},                 // shell injection
 		{Package: "com.x.y", Intercept: true, Proxy: "a'b:1"},        // quote
@@ -201,5 +206,45 @@ func TestInterceptWiringLive(t *testing.T) {
 	rev, _ = run(ctx, serial, "reverse", "--list")
 	if strings.Contains(string(fwd), "tcp:8082") || strings.Contains(string(rev), "18080") || strings.Contains(string(rev), "18090") {
 		t.Errorf("mappings left behind: %s / %s", fwd, rev)
+	}
+}
+
+// Stacks on events through the app's own path: the stacks of the app's file
+// opens arrive, as many as its openat events, and the tracer leaves no
+// kallsyms copy on the device.
+// EPTRACER_TEST_SERIAL=<serial> EPTRACER_TEST_PACKAGE=<app> go test ./internal/android
+func TestStackOnLive(t *testing.T) {
+	serial, pkg := os.Getenv("EPTRACER_TEST_SERIAL"), os.Getenv("EPTRACER_TEST_PACKAGE")
+	if serial == "" || pkg == "" {
+		t.Skip("EPTRACER_TEST_SERIAL / EPTRACER_TEST_PACKAGE not set")
+	}
+	ctx := context.Background()
+	if in := Inspect(ctx, serial); !in.Supported {
+		t.Fatalf("device not ready: %+v", in)
+	}
+	sk := &liveSink{types: map[string]int{}, end: make(chan tracer.End, 1)}
+	s, plan, err := Start(Options{Serial: serial, Package: pkg, StackOn: "openat,signals"}, sk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("command: %q", plan.Command)
+	shell(ctx, serial, "am force-stop "+pkg)
+	time.Sleep(2 * time.Second)
+	shell(ctx, serial, "monkey -p "+pkg+" -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1")
+	time.Sleep(4 * time.Second)
+	s.Stop()
+	select {
+	case e := <-sk.end:
+		t.Logf("end %+v, events %v", e, sk.types)
+	case <-time.After(20 * time.Second):
+		t.Fatal("the session did not end after Stop")
+	}
+	sk.mu.Lock()
+	defer sk.mu.Unlock()
+	if sk.types["stack"] == 0 {
+		t.Fatalf("no stack taken on an event: %v", sk.types)
+	}
+	if out, _ := rootShell(ctx, serial, "ls /data/local/tmp | grep -c eptracer-kallsyms || true"); out != "0" {
+		t.Errorf("kallsyms copies left on the device: %s", out)
 	}
 }

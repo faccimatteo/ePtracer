@@ -173,7 +173,33 @@ export function installMock() {
               if (n % 9 === 0) b.push(ev('syscall', { pid, tid: pid, name: 'mmap', args: { addr: '0x0', length: 65536, prot: 7, flags: 34, fd: -1, off: 0 } }))
               if (n % 13 === 0) b.push(ev('syscall', { pid: pid + n, tid: pid + n, name: 'execve', args: { filename: '/system/bin/sh', argv: '0x1', envp: '0x2' } }))
               if (n === 20) b.push(ev('syscall', { pid, tid: pid, name: 'setuid', args: { uid: 0 } }))
-              if (n % 5 === 0) b.push(ev('syscall', { pid, tid: pid, name: 'openat', args: { dfd: -100, filename: '/data/data/app/shared_prefs/session.xml', flags: 577, mode: 432 } }))
+              if (n % 5 === 0) {
+                const o = ev('syscall', { pid, tid: pid, name: 'openat', args: { dfd: -100, filename: n % 10 ? '/data/data/app/shared_prefs/session.xml' : '/system/xbin/su', flags: 577, mode: 432 } })
+                b.push(o)
+                // --stack-on openat: the same tid and ts as its syscall
+                b.push({
+                    ...ev('stack', {
+                      pid, tid: pid, cpu: 1, trigger: { kind: 'syscall', syscall: 'openat', nr: 56 }, kernel: [],
+                      user: [
+                        { addr: '0x7f10a1', sym: '__openat' },
+                        n % 10
+                          ? { addr: '0x55d0a2', sym: 'prefs::Store::save(std::string const&)', file: 'src/prefs/store.cc', line: 88 }
+                          : { addr: '0x7c11f0', module: '/data/app/com.x/lib/arm64/libguard.so', module_off: '0x1a2f0' },
+                        n % 10
+                          ? { addr: '0x55d0a3', sym: 'session::persist()' }
+                          : { addr: '0x7c1004', module: '/data/app/com.x/lib/arm64/libguard.so', module_off: '0x18004' },
+                        { addr: '0x55d0a4', sym: 'main' },
+                      ],
+                    }),
+                    ts: o.ts,
+                  } as AnyEvent)
+              }
+              if (n % 17 === 3)
+                b.push(ev('stack', {
+                  pid, tid: pid + 1, cpu: 2, trigger: { kind: 'signal', signal: 'SIGSEGV', sig: 11, code: 1, to: pid + 1 },
+                  kernel: [{ addr: '0xffffffc0', sym: 'do_page_fault' }],
+                  user: [{ addr: '0x7c2200', module: '/data/app/com.x/lib/arm64/libguard.so', module_off: '0x2200' }, { addr: '0x55d0b0', sym: 'worker::run()' }],
+                }))
               if (++n % 25 === 0) {
                 b.push(ev('process.start', { pid: pid + n, ppid: pid, comm: 'api-server', via: 'fork' }))
                 b.push(ev('process.exit', { pid: pid + n, comm: 'api-server', exit_code: 0 }))
@@ -181,7 +207,7 @@ export function installMock() {
               emit('session:events', b)
             }, 100)
           }, 800)
-          return ['pkexec', pf.binary, o.target === 'pid' ? '-P' : '-p', String(pid), '-S', '-s', '--json']
+          return ['pkexec', pf.binary, o.target === 'pid' ? '-P' : '-p', String(pid), '-S', '-s', ...(o.stackOn ? ['--stack-on', o.stackOn] : []), '--json']
         },
       },
     },

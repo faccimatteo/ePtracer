@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte'
   import { backend } from '../lib/backend'
+  import { DEFAULT_STACK_ON } from '../lib/format'
   import { session } from '../lib/session.svelte'
   import type { Preflight, Process } from '../lib/types'
 
@@ -20,6 +21,8 @@
   let syscalls = $state(true)
   let stacks = $state(true)
   let followForks = $state(true)
+  let onEvents = $state(true)
+  let stackOn = $state(DEFAULT_STACK_ON)
 
   onMount(() => {
     backend.preflight().then((p) => {
@@ -62,7 +65,7 @@
     !!pf &&
       pf.supported &&
       pf.elevation.mode !== 'none' &&
-      (syscalls || stacks) &&
+      (syscalls || stacks || onEvents) &&
       (target === 'pid' ? !!picked : program.trim() !== ''),
   )
 
@@ -75,6 +78,7 @@
       syscalls,
       stacks,
       followForks,
+      stackOn: onEvents ? stackOn.trim() : '',
     })
   }
 </script>
@@ -196,6 +200,16 @@
         <div><b>Stack traces</b><span class="muted">sampled call stacks: where the program spends its time, in user and kernel code</span></div>
       </label>
       <label class="mode">
+        <input type="checkbox" bind:checked={onEvents} />
+        <div>
+          <b>Who did it</b>
+          <span class="muted">the stack at each file open, program run, memory made executable, ptrace, connection and crash: which code did what</span>
+          {#if onEvents}
+            <input class="mono events" type="text" bind:value={stackOn} title="system calls by name, and 'signals' for the fault signals" />
+          {/if}
+        </div>
+      </label>
+      <label class="mode">
         <input type="checkbox" bind:checked={followForks} />
         <div><b>Include child processes</b><span class="muted">also trace what the target starts</span></div>
       </label>
@@ -208,6 +222,7 @@
 </div>
 
 <style>
+  .events { margin-top: 6px; width: 100%; font-size: 12px; }
   .setup {
     display: grid;
     grid-template-rows: auto 1fr auto;

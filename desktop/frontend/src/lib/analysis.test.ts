@@ -1,14 +1,18 @@
 import { describe, expect, it } from 'vitest'
 import {
+  addOrigin,
   aggregate,
+  eventKey,
   newSummary,
   summarize,
   trafficKind,
   trafficText,
   type FuncStat,
+  type OriginStat,
   type StackStat,
 } from './analysis'
-import type { LogEvent, SyscallEvent } from './types'
+import { stackAtSpec, triggerLabel } from './format'
+import type { LogEvent, StackEvent, SyscallEvent } from './types'
 
 let seq = 0
 const sc = (name: string, args: SyscallEvent['args'], ts = 1_000_000_000, pid = 10): SyscallEvent => ({
@@ -95,5 +99,46 @@ describe('traffic', () => {
   it('shortens the text', () => {
     expect(trafficText('[bridge] 1.0 dropped')).toBe('1.0 dropped')
     expect(trafficText('[>] intercept host:443  TLS  pid=1')).toBe('host:443  TLS  pid=1')
+  })
+})
+
+describe('stacks on events', () => {
+  const st = (ts: number, trigger: StackEvent['trigger'], user: StackEvent['user']): StackEvent => ({
+    v: 1, seq: ts, ts, type: 'stack', pid: 7, tid: 8, cpu: 0, kernel: [], trigger, user,
+  })
+
+  it('groups by event and code path, keeping the latest', () => {
+    const origins = new Map<string, OriginStat>()
+    const fromSave = [{ addr: '0x1', sym: '__openat' }, { addr: '0x2', sym: 'save' }, { addr: '0x0' }]
+    const fromGuard = [{ addr: '0x1', sym: '__openat' }, { addr: '0x9', module: '/data/app/x/lib/arm64/libguard.so', module_off: '0x1a2f0' }]
+    addOrigin(origins, st(1, { kind: 'syscall', syscall: 'openat', nr: 56 }, fromSave))
+    addOrigin(origins, st(2, { kind: 'syscall', syscall: 'openat', nr: 56 }, fromSave))
+    addOrigin(origins, st(3, { kind: 'syscall', syscall: 'openat', nr: 56 }, fromGuard))
+    addOrigin(origins, st(4, { kind: 'signal', signal: 'SIGSEGV', sig: 11, code: 1, to: 8 }, fromGuard))
+    addOrigin(origins, st(5, undefined, fromSave)) // a sample: not an origin
+    const list = [...origins.values()].sort((a, b) => b.count - a.count)
+    expect(list.map((o) => [o.label, o.names.join(' < '), o.count])).toEqual([
+      ['openat', '__openat < save', 2],
+      ['openat', '__openat < [libguard.so]', 1],
+      ['SIGSEGV', '__openat < [libguard.so]', 1],
+    ])
+    expect(list[0].first).toBe(1)
+    expect(list[0].sample.ts).toBe(2)
+  })
+
+  it('labels every kind of trigger', () => {
+    expect(triggerLabel({ kind: 'syscall', nr: 999 })).toBe('syscall 999')
+    expect(triggerLabel({ kind: 'signal', sig: 5, signal: 'SIGTRAP' })).toBe('SIGTRAP')
+    expect(triggerLabel({ kind: 'probe', at: '/system/lib64/libfoo.so+0x1234' })).toBe('libfoo.so+0x1234')
+  })
+
+  it('joins a syscall and its stack by tid and timestamp', () => {
+    expect(eventKey(8, 1795516080125454701)).toBe(eventKey(8, 1795516080125454701))
+    expect(eventKey(8, 1)).not.toBe(eventKey(9, 1))
+  })
+
+  it('offers --stack-at only for a file offset', () => {
+    expect(stackAtSpec({ addr: '0x9', module: '/system/lib64/libfoo.so', module_off: '0x10' })).toBe('/system/lib64/libfoo.so+0x10')
+    expect(stackAtSpec({ addr: '0x9', sym: 'f' })).toBeNull()
   })
 })

@@ -9,6 +9,7 @@ import (
 	"io"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -27,6 +28,28 @@ type Options struct {
 	Syscalls    bool `json:"syscalls"`
 	Stacks      bool `json:"stacks"`
 	FollowForks bool `json:"followForks"`
+	// StackOn: the stack at each of these events (--stack-on), e.g.
+	// "openat,execve,signals". Empty: none.
+	StackOn string `json:"stackOn"`
+}
+
+// DefaultStackOn is what "stacks on events" means when nothing else is said:
+// the actions worth knowing the origin of in a program one does not know.
+const DefaultStackOn = "openat,execve,mprotect,memfd_create,ptrace,connect,signals"
+
+var reStackOn = regexp.MustCompile(`^[a-z0-9_]+(,[a-z0-9_]+)*$`)
+
+// StackOnArgs is --stack-on for a list typed by the user, spaces allowed.
+func StackOnArgs(list string) ([]string, error) {
+	l := strings.ToLower(strings.Join(strings.Fields(list), ""))
+	l = strings.Trim(l, ",")
+	if l == "" {
+		return nil, nil
+	}
+	if !reStackOn.MatchString(l) {
+		return nil, fmt.Errorf("stacks on events: %q is not a comma separated list of system calls", list)
+	}
+	return []string{"--stack-on", l}, nil
 }
 
 // Argv turns the options into ePtracer's command line (without the binary).
@@ -69,7 +92,11 @@ func (o Options) Argv() ([]string, error) {
 	default:
 		return nil, fmt.Errorf("unknown target kind %q", o.Target)
 	}
-	if !o.Syscalls && !o.Stacks {
+	stackOn, err := StackOnArgs(o.StackOn)
+	if err != nil {
+		return nil, err
+	}
+	if !o.Syscalls && !o.Stacks && stackOn == nil {
 		return nil, errors.New("pick at least one of system calls and stack traces")
 	}
 	if o.Syscalls {
@@ -78,6 +105,7 @@ func (o Options) Argv() ([]string, error) {
 	if o.Stacks {
 		argv = append(argv, "-s")
 	}
+	argv = append(argv, stackOn...)
 	if o.FollowForks {
 		argv = append(argv, "-F")
 	}

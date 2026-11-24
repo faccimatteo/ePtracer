@@ -1,4 +1,8 @@
-import type { Frame, SyscallEvent } from './types'
+import type { Frame, StackTrigger, SyscallEvent } from './types'
+
+/** "Stacks on events": what the origin of is worth knowing in a program one
+ * does not know (tracer.DefaultStackOn on the Go side) */
+export const DEFAULT_STACK_ON = 'openat,execve,mprotect,memfd_create,ptrace,connect,signals'
 
 /** "+12.345s" from the session start */
 export function rel(tsNs: number, startMs: number): string {
@@ -47,6 +51,23 @@ export function stackNames(frames: Frame[]): string[] {
     out.push(n)
   }
   return out
+}
+
+/** What made a stack be taken: "openat", "SIGSEGV", "libfoo.so+0x1234" */
+export function triggerLabel(t: StackTrigger): string {
+  switch (t.kind) {
+    case 'syscall':
+      return t.syscall ?? `syscall ${t.nr ?? '?'}`
+    case 'signal':
+      return t.signal ?? `signal ${t.sig ?? '?'}`
+    case 'probe':
+      return t.at ? `${basename(t.at.replace(/\+[^+]*$/, ''))}+${t.at.split('+').pop()}` : 'probe'
+  }
+}
+
+/** --stack-at for a frame: its file and offset, when it has them */
+export function stackAtSpec(f: Frame): string | null {
+  return f.module && f.module_off && !f.module.includes('!') ? `${f.module}+${f.module_off}` : null
 }
 
 export function frameWhere(f: Frame): string {

@@ -2,9 +2,12 @@
   import { num } from '../lib/format'
   import { session, type FuncStat, type StackStat } from '../lib/session.svelte'
   import FlameGraph from './FlameGraph.svelte'
+  import OriginView from './OriginView.svelte'
 
   let side = $state<'user' | 'kernel'>('user')
-  let view = $state<'flame' | 'functions'>('flame')
+  let chosen = $state<'flame' | 'functions' | 'events' | null>(null)
+  // stacks on events only (no -s): straight to them
+  const view = $derived(chosen ?? (!session.sampleTotal && session.originTotal ? 'events' : 'flame'))
   let sortBy = $state<'total' | 'self'>('total')
   let query = $state('')
   let fn = $state<string | null>(null)
@@ -26,7 +29,7 @@
       .sort((a, b) => b.count - a.count)
       .slice(0, 50)
       .map((s) => ({ ...s, pids: new Set(s.pids) }))
-    return { samples, list, top, total: session.stackTotal }
+    return { samples, list, top, total: session.sampleTotal, events: session.originTotal }
   })
 
   const pct = (n: number) => (data.samples ? ((100 * n) / data.samples).toFixed(1) + '%' : '')
@@ -34,23 +37,34 @@
 
 <div class="wrap">
   <div class="tools">
+    {#if view !== 'events'}
     <div class="seg">
       <button class:on={side === 'user'} onclick={() => { side = 'user'; fn = null }}>User code</button>
       <button class:on={side === 'kernel'} onclick={() => { side = 'kernel'; fn = null }}>Kernel</button>
     </div>
+    {/if}
     <div class="seg">
-      <button class:on={view === 'flame'} onclick={() => (view = 'flame')}>Flame graph</button>
-      <button class:on={view === 'functions'} onclick={() => (view = 'functions')}>Functions</button>
+      <button class:on={view === 'flame'} onclick={() => (chosen = 'flame')} title="sampled: where the time goes">Flame graph</button>
+      <button class:on={view === 'functions'} onclick={() => (chosen = 'functions')}>Functions</button>
+      <button class:on={view === 'events'} onclick={() => (chosen = 'events')} title="taken at system calls and signals: which code did what">
+        On events{#if data.events}&nbsp;<span class="cnt">{num(data.events)}</span>{/if}
+      </button>
     </div>
+    {#if view !== 'events'}
     <input type="search" placeholder="Find a function" bind:value={query} />
     <span class="muted small">
       {num(data.total)} samples, {num(data.samples)} with a {side} stack
     </span>
+    {/if}
   </div>
 
-  {#if !data.samples}
+  {#if view === 'events'}
+    <OriginView />
+  {:else if !data.samples}
     <div class="empty">
-      {#if session.status === 'running'}
+      {#if !data.total && data.events}
+        No sampled stack: this session took stacks on events only (see On events).
+      {:else if session.status === 'running'}
         Waiting for samples… A sample is taken while the target runs on a CPU: an idle process
         produces none.
       {:else}
@@ -121,6 +135,7 @@
   .seg button { border-radius: 0; }
   .seg button:first-child { border-radius: 6px 0 0 6px; }
   .seg button:last-child { border-radius: 0 6px 6px 0; border-left: none; }
+  .cnt { opacity: 0.7; font-size: 11px; }
   .seg button.on { background: var(--accent); border-color: var(--accent); color: var(--accent-text); }
   .split { flex: 1; display: grid; grid-template-columns: minmax(380px, 1fr) minmax(380px, 1fr); min-height: 0; border-top: 1px solid var(--border); }
   .funcs { overflow: auto; background: var(--panel); border-right: 1px solid var(--border); }

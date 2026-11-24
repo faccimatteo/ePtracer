@@ -1,5 +1,6 @@
 <script lang="ts">
-  import { clock, num, rel, syscallArgs, syscallText } from '../lib/format'
+  import { eventKey } from '../lib/analysis'
+  import { clock, frameName, frameWhere, num, rel, syscallArgs, syscallText } from '../lib/format'
   import { session } from '../lib/session.svelte'
   import type { SyscallEvent } from '../lib/types'
   import SyscallSummary from './SyscallSummary.svelte'
@@ -58,6 +59,13 @@
     if (follow !== atBottom) follow = atBottom
   }
 
+  // the stack taken on this very call (--stack-on), if any
+  const hasStack = (e: SyscallEvent) => session.stackOf.has(eventKey(e.tid, e.ts))
+  const selStack = $derived.by(() => {
+    session.version
+    return selected ? session.stackOf.get(eventKey(selected.tid, selected.ts)) ?? null : null
+  })
+
   function toggle(n: string) {
     const s = new Set(names)
     if (s.has(n)) s.delete(n)
@@ -114,7 +122,7 @@
             <span class="c-t muted" title={clock(e.ts)}>{rel(e.ts, session.startedAt)}</span>
             <span class="c-pid"><button class="pid" onclick={(ev) => { ev.stopPropagation(); pidFilter = e.pid }}>{e.pid}</button></span>
             <span class="c-tid muted">{e.tid}</span>
-            <span class="c-n">{e.name}</span>
+            <span class="c-n">{e.name}{#if hasStack(e)}<span class="st" title="its stack was taken: select the row">⌥</span>{/if}</span>
             <span class="a">{syscallArgs(e)}</span>
           </div>
         {/each}
@@ -132,6 +140,14 @@
             {/each}
           </tbody>
         </table>
+        {#if selStack}
+          <h3>called from</h3>
+          <ol class="frames mono selectable">
+            {#each (selStack.user ?? []).filter((f) => !/^0x0*$/.test(f.addr)) as f}
+              <li class:unnamed={!f.sym} title={f.module ?? f.addr}>{frameName(f)}{#if frameWhere(f)}<span class="muted"> {frameWhere(f)}</span>{/if}</li>
+            {/each}
+          </ol>
+        {/if}
         {#if selected.raw}
           <h3>raw registers</h3>
           <div class="mono small selectable">{selected.raw.join('  ')}</div>
@@ -166,8 +182,13 @@
   .c-t { width: 84px; flex: none; }
   .c-pid { width: 64px; flex: none; }
   .c-tid { width: 64px; flex: none; }
-  .c-n { width: 80px; flex: none; font-weight: 600; }
+  .c-n { width: 104px; flex: none; font-weight: 600; overflow: hidden; text-overflow: ellipsis; }
   .a { overflow: hidden; text-overflow: ellipsis; }
+  .st { color: var(--accent); margin-left: 4px; font-weight: 400; }
+  .frames { margin: 4px 0 14px; padding: 0; list-style: none; font-size: 12px; }
+  .frames li { padding: 1px 0 1px 8px; border-left: 2px solid var(--border); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .frames li:first-child { font-weight: 600; }
+  .frames li.unnamed { color: var(--muted); }
   .pid { background: none; border: none; padding: 0; color: var(--accent); font: inherit; }
   .detail { width: 340px; flex: none; border-left: 1px solid var(--border); padding: 12px 14px; overflow: auto; background: var(--panel); }
   .dh { display: flex; justify-content: space-between; align-items: center; }
