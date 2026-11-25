@@ -1052,57 +1052,101 @@ static __always_inline __u8 classify_payload(const void *buf, __u64 len)
     return HTTP_PROTO_UNKNOWN;
 }
 
-/* Copy a payload to the ring buffer, tagged with the peer endpoint currently
- * associated to the calling thread. */
-static __always_inline void submit_http_chunk(const void *buf, __u64 len, __u32 pid,
-                                              __u8 source, __u8 direction,
-                                              __u8 protocol, __u64 stream_id)
+/* A payload longer than one event is sent in pieces of HTTP_CHUNK bytes, up
+ * to HTTP_MAX_CHUNKS of them; past that the last piece is marked truncated.
+ * One byte under MAX_HTTP_DATA_SIZE: the read size is masked with
+ * MAX_HTTP_DATA_SIZE - 1 for the verifier, so a full MAX_HTTP_DATA_SIZE would
+ * read nothing at all. */
+#define HTTP_CHUNK       (MAX_HTTP_DATA_SIZE - 1)
+#define HTTP_MAX_CHUNKS  16
+
+/*
+ * http_emit_piece
+ *
+ * Description:
+ * Copies bytes [off, off + HTTP_CHUNK) of a payload to the ring buffer,
+ * tagged with the peer endpoint currently associated to the calling thread.
+ * A global function, like http_emit_chunks: the verifier checks each once on
+ * its own, so a long payload costs the calling programs a loop of calls only.
+ *
+ * Params:
+ * buf, len: the payload, in the process's memory.
+ * off: where this piece starts.
+ * stream_id: the connection, see struct http_event_t.
+ * who: pid << 32 | protocol << 16 | direction << 8 | source.
+ *
+ * Return:
+ * 1 when a piece was sent, 0 otherwise.
+ */
+__noinline int http_emit_piece(__u64 buf, __u64 len, __u64 off, __u64 stream_id, __u64 who)
 {
-    struct http_event_t *ev = NULL;
     struct conn_info_t *conn = NULL;
+    struct http_event_t *ev = NULL;
     __u64 pid_tgid = bpf_get_current_pid_tgid();
+    __u64 rest = 0;
     __u32 capture = 0;
 
-    if (len == 0)
-        return;
-
-    capture = len > MAX_HTTP_DATA_SIZE ? MAX_HTTP_DATA_SIZE : (__u32)len;
+    if (off >= len)
+        return 0;
+    rest = len - off;
+    capture = rest > HTTP_CHUNK ? HTTP_CHUNK : (__u32)rest;
 
     ev = bpf_ringbuf_reserve(&http_rb_map, sizeof(*ev), 0);
     if (!ev)
-        return;
+        return 0;
 
-    /* Mask the read size to [0, MAX-1] with a barrier, the one form the
-     * stricter verifiers keep bounded across a spill/reload (MAX_HTTP_DATA_SIZE
-     * is a power of two); a chunk of exactly MAX is captured one byte short. */
+    /* bounded for the verifier across a spill/reload */
     barrier_var(capture);
     capture &= (MAX_HTTP_DATA_SIZE - 1);
 
     ev->timestamp_ns = bpf_ktime_get_ns();
     ev->stream_id = stream_id;
-    ev->pid = pid;
+    ev->pid = (__u32)(who >> 32);
     ev->tid = (__u32)pid_tgid;
     ev->data_len = capture;
-    ev->total_len = len > 0xffffffffULL ? 0xffffffffU : (__u32)len;
-    ev->source = source;
-    ev->direction = direction;
-    ev->protocol = protocol;
-    ev->truncated = capture < len;
+    /* a piece before the last is whole; the last one says what was left,
+     * more than it holds only past HTTP_MAX_CHUNKS pieces */
+    if (rest > HTTP_CHUNK && off < (HTTP_MAX_CHUNKS - 1) * HTTP_CHUNK)
+        ev->total_len = capture;
+    else
+        ev->total_len = rest > 0xffffffffULL ? 0xffffffffU : (__u32)rest;
+    ev->source = who & 0xff;
+    ev->direction = (who >> 8) & 0xff;
+    /* only the first piece starts where the protocol can be told */
+    ev->protocol = off ? HTTP_PROTO_UNKNOWN : (who >> 16) & 0xff;
+    ev->truncated = ev->total_len > capture;
     __builtin_memset(&ev->conn, 0, sizeof(ev->conn));
-
     conn = bpf_map_lookup_elem(&thread_conn_map, &pid_tgid);
     if (conn)
         __builtin_memcpy(&ev->conn, conn, sizeof(ev->conn));
-
     if (bpf_get_current_comm(&ev->comm, sizeof(ev->comm)) < 0)
         ev->comm[0] = 0;
 
-    if (bpf_probe_read_user(&ev->data, capture, buf) < 0) {
+    if (bpf_probe_read_user(&ev->data, capture, (const void *)(buf + off)) < 0) {
         bpf_ringbuf_discard(ev, 0);
-        return;
+        return 0;
     }
-
     bpf_ringbuf_submit(ev, 0);
+    return 1;
+}
+
+/* every piece of a payload, up to HTTP_MAX_CHUNKS of them */
+__noinline int http_emit_chunks(__u64 buf, __u64 len, __u64 stream_id, __u64 who)
+{
+    int i;
+
+    for (i = 0; i < HTTP_MAX_CHUNKS; i++)
+        if (!http_emit_piece(buf, len, (__u64)i * HTTP_CHUNK, stream_id, who))
+            break;
+    return 0;
+}
+
+static __always_inline void submit_http_chunk(const void *buf, __u64 len, __u32 pid,
+                                              __u8 source, __u8 direction,
+                                              __u8 protocol, __u64 stream_id)
+{
+    http_emit_chunks((__u64)buf, len, stream_id,
+                     (__u64)pid << 32 | (__u64)protocol << 16 | (__u64)direction << 8 | source);
 }
 
 /* ------------------------- TLS layer (SSL uprobes) ----------------------- */

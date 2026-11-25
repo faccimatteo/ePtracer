@@ -17,6 +17,7 @@
 
 #define HTTP2_MAX_CONNS         128
 #define HTTP2_MAX_STREAMS       512
+#define HTTP2_MAX_HPACK_TABLE   (1u << 20)   /* largest dynamic table a peer may use */
 #define HTTP2_FRAME_HEADER_LEN  9
 #define HTTP2_MAX_MESSAGE_BYTES (8 * 1024 * 1024)
 /* A header block is a few KB: anything near this is a CONTINUATION flood */
@@ -63,6 +64,11 @@ struct http2_stream {
 	__u32  id;
 	char   request_summary[HTTP_REQUEST_LINE_MAX];
 	unsigned int request_id;    /* --json: the request's id, for reply_to */
+	/* the request was rendered and its response not yet: the stream is kept
+	 * with both halves closed (a GET ends before its answer starts), so that
+	 * the response finds request_id and request_summary */
+	int    awaiting;
+	__u64  parked_ts;
 	struct http2_half half[2];  /* indexed by enum http_direction */
 };
 
@@ -190,6 +196,13 @@ static struct http2_conn *find_http2_conn(const struct http_event_t *ev)
 		log_error("[!] Cannot create the HPACK decoder");
 		return NULL;
 	}
+	/* The encoder sizes its dynamic table by what the peer advertised in
+	 * SETTINGS_HEADER_TABLE_SIZE, which this side never sees as a setting,
+	 * and opens the next header block with a size update to it. A decoder
+	 * capped at the default 4096 rejects any larger one: the first request
+	 * of a connection decodes, every later one fails. Accept what a real
+	 * peer could have allowed. */
+	nghttp2_hd_inflate_change_table_size(http2_conns[free_slot].inflater, HTTP2_MAX_HPACK_TABLE);
 
 	http2_conns[free_slot].in_use = 1;
 	http2_conns[free_slot].conn_id = ev->stream_id;
@@ -222,8 +235,22 @@ static struct http2_stream *find_http2_stream(__u64 conn_id, __u32 id)
 			free_slot = i;
 	}
 
-	if (free_slot < 0)
-		return NULL;
+	/* full: give up the stream parked longest for a response that may never
+	 * come (reset, connection gone) */
+	if (free_slot < 0) {
+		__u64 oldest = ~0ULL;
+
+		for (i = 0; i < HTTP2_MAX_STREAMS; i++) {
+			struct http2_stream *s = &http2_streams[i];
+
+			if (s->awaiting && !s->half[0].open && !s->half[1].open && s->parked_ts < oldest) {
+				oldest = s->parked_ts;
+				free_slot = i;
+			}
+		}
+		if (free_slot < 0)
+			return NULL;
+	}
 
 	memset(&http2_streams[free_slot], 0, sizeof(http2_streams[free_slot]));
 	http2_streams[free_slot].in_use = 1;
@@ -243,6 +270,14 @@ static struct http2_stream *find_http2_stream(__u64 conn_id, __u32 id)
  * struct http2_stream *stream: stream to clean up.
  * __u8 direction: direction that just finished.
  * */
+static __u64 half_ts_now(void)
+{
+	struct timespec now;
+
+	clock_gettime(CLOCK_MONOTONIC, &now);
+	return (__u64)now.tv_sec * 1000000000ULL + (__u64)now.tv_nsec;
+}
+
 static void release_http2_half(struct http2_stream *stream, __u8 direction)
 {
 	struct http2_half *half = &stream->half[direction];
@@ -251,7 +286,11 @@ static void release_http2_half(struct http2_stream *stream, __u8 direction)
 	http2_buf_reset(&half->body);
 	memset(half, 0, sizeof(*half));
 
-	if (!stream->half[HTTP_EGRESS].open && !stream->half[HTTP_INGRESS].open)
+	if (stream->half[HTTP_EGRESS].open || stream->half[HTTP_INGRESS].open)
+		return;
+	if (stream->awaiting)
+		stream->parked_ts = half_ts_now();
+	else
 		stream->in_use = 0;
 }
 
@@ -341,6 +380,7 @@ static void render_http2_message(struct http2_conn *conn, struct http2_stream *s
 				  body, body_len, decoded != NULL);
 		if (!is_response)
 			stream->request_id = id;
+		stream->awaiting = !is_response;
 		dump_message_to_file(id, is_response, message.data, message.len);
 		goto out;
 	}
@@ -364,6 +404,7 @@ static void render_http2_message(struct http2_conn *conn, struct http2_stream *s
 	if (!is_response)
 		snprintf(stream->request_summary, sizeof(stream->request_summary), "%.*s",
 			 (int)sizeof(stream->request_summary) - 1, half->summary);
+	stream->awaiting = !is_response;
 
 out:
 	free(decoded);
@@ -624,10 +665,60 @@ static void http2_handle_frame(struct http2_conn *conn, const char *frame,
  * Params:
  * const struct http_event_t *ev: event delivered by the ring buffer.
  * */
+/*
+ * http2_forget_conn
+ *
+ * Description:
+ * Drops both directions of a connection id and its streams. The id is the
+ * SSL* pointer (or pid and fd): once a connection is freed it is handed to
+ * the next one, whose HPACK tables start empty. Decoding it with the old
+ * tables desynchronizes HPACK and loses every later request.
+ * */
+static void http2_forget_conn(__u64 conn_id)
+{
+	int i = 0;
+
+	for (i = 0; i < HTTP2_MAX_CONNS; i++) {
+		struct http2_conn *c = &http2_conns[i];
+
+		if (!c->in_use || c->conn_id != conn_id)
+			continue;
+		nghttp2_hd_inflate_del(c->inflater);
+		http2_buf_reset(&c->frames);
+		http2_buf_reset(&c->block);
+		memset(c, 0, sizeof(*c));
+	}
+	for (i = 0; i < HTTP2_MAX_STREAMS; i++) {
+		struct http2_stream *st = &http2_streams[i];
+
+		if (!st->in_use || st->conn_id != conn_id)
+			continue;
+		http2_buf_reset(&st->half[0].headers);
+		http2_buf_reset(&st->half[0].body);
+		http2_buf_reset(&st->half[1].headers);
+		http2_buf_reset(&st->half[1].body);
+		memset(st, 0, sizeof(*st));
+	}
+}
+
+/* a known connection id now carrying another connection: the client sends
+ * the preface again. (Not the peer: it comes from the thread's last connect,
+ * and changes under a connection that a thread shares with others.) */
+static int http2_conn_reused(const struct http2_conn *conn, const struct http_event_t *ev)
+{
+	return conn->last_ts && ev->data_len >= sizeof(HTTP2_PREFACE) - 1 &&
+	       memcmp(ev->data, HTTP2_PREFACE, sizeof(HTTP2_PREFACE) - 1) == 0;
+}
+
 static void http2_stream_push(const struct http_event_t *ev)
 {
 	struct http2_conn *conn = find_http2_conn(ev);
 	size_t offset = 0;
+
+	if (conn && http2_conn_reused(conn, ev)) {
+		http2_forget_conn(ev->stream_id);
+		conn = find_http2_conn(ev);
+	}
 
 	if (!conn) {
 		print_chunk_event(ev);
