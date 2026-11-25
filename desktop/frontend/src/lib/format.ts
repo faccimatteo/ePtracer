@@ -122,3 +122,18 @@ export function syscallText(ev: SyscallEvent): string {
 export function num(n: number): string {
   return n.toLocaleString()
 }
+
+/** a process's name: comm is cut to 15 bytes by the kernel ("om.etsy.android"),
+ *  so the program name from the command line when comm is its tail */
+export function procName(comm: string, cmdline: string): string {
+  const argv0 = cmdline.split(' ')[0] ?? ''
+  const base = argv0.split('/').pop() ?? ''
+  return comm.length >= 15 && base.length > comm.length && base.endsWith(comm) ? base : comm
+}
+
+/** how adb reaches a device, from its serial: host:port and the mDNS names
+ *  of wireless debugging are over the network */
+export function deviceLink(d: { serial: string; emulator?: boolean }): string {
+  if (d.emulator) return 'emulator'
+  return /:\d+$|\._adb-tls-connect\./.test(d.serial) ? 'Wi-Fi' : 'USB'
+}

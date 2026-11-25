@@ -27,8 +27,14 @@
   const sel = $derived(data.list.find((o) => o.key === picked) ?? null)
 
   // the frame worth showing first: the innermost one outside libc's wrappers
+  // (__openat, syscall, and the one named after the call itself: mprotect)
   function caller(o: OriginStat): string {
-    return o.names.find((n) => !/^(__|_?syscall|syscall)/.test(n)) ?? o.names[0] ?? '?'
+    return (
+      o.names.find((n) => n !== o.label && !/^(__|_?syscall|syscall)/.test(n)) ??
+      o.names.find((n) => n !== o.label) ??
+      o.names[0] ??
+      '?'
+    )
   }
 
   async function copy(spec: string) {

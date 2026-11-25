@@ -2,7 +2,7 @@
   import { onMount } from 'svelte'
   import { backend } from '../lib/backend'
   import { session } from '../lib/session.svelte'
-  import { DEFAULT_STACK_ON } from '../lib/format'
+  import { DEFAULT_STACK_ON, deviceLink } from '../lib/format'
   import type { AndroidDevice, AndroidInfo, AndroidPackage } from '../lib/types'
 
   // the last proxy settings, so they need typing once (this viewer only)
@@ -174,7 +174,7 @@
           >
             <b>{d.model || d.serial}</b>
             <span class="muted small">
-              {d.state === 'device' ? (d.emulator ? 'emulator' : 'USB') : d.state === 'unauthorized' ? 'accept the USB debugging prompt on the device' : d.state}
+              {d.state === 'device' ? deviceLink(d) : d.state === 'unauthorized' ? 'accept the USB debugging prompt on the device' : d.state}
             </span>
           </button>
         {/each}

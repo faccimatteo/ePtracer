@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { clock } from '../lib/format'
+  import { clock, procName } from '../lib/format'
   import { session } from '../lib/session.svelte'
 
   const rows = $derived.by(() => {
@@ -21,7 +21,7 @@
           <tr class:gone={!!p.exit}>
             <td class="mono">{p.pid}</td>
             <td class="mono muted">{p.ppid ?? ''}</td>
-            <td>{p.comm}</td>
+            <td>{procName(p.comm, p.cmdline)}</td>
             <td class="muted">{p.via}</td>
             <td class="mono muted">{clock(p.startTs)}</td>
             <td class="mono muted">{p.exitTs ? `${clock(p.exitTs)} (${p.exit})` : ''}</td>

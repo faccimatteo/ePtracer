@@ -11,7 +11,7 @@ import {
   type OriginStat,
   type StackStat,
 } from './analysis'
-import { stackAtSpec, triggerLabel } from './format'
+import { deviceLink, procName, stackAtSpec, triggerLabel } from './format'
 import type { LogEvent, StackEvent, SyscallEvent } from './types'
 
 let seq = 0
@@ -140,5 +140,22 @@ describe('stacks on events', () => {
   it('offers --stack-at only for a file offset', () => {
     expect(stackAtSpec({ addr: '0x9', module: '/system/lib64/libfoo.so', module_off: '0x10' })).toBe('/system/lib64/libfoo.so+0x10')
     expect(stackAtSpec({ addr: '0x9', sym: 'f' })).toBeNull()
+  })
+})
+
+describe('processes', () => {
+  it('names an app by its command line when the kernel cut the name', () => {
+    expect(procName('om.etsy.android', 'com.etsy.android')).toBe('com.etsy.android')
+    expect(procName('main', 'zygote64')).toBe('main')
+    expect(procName('sleep', '/system/bin/sleep 1')).toBe('sleep')
+  })
+})
+
+describe('devices', () => {
+  it('tells USB from Wi-Fi and emulators', () => {
+    expect(deviceLink({ serial: '0A1B2C3D4E5F' })).toBe('USB')
+    expect(deviceLink({ serial: '192.168.0.50:5555' })).toBe('Wi-Fi')
+    expect(deviceLink({ serial: 'adb-0A1B2C3D4E5F-x._adb-tls-connect._tcp' })).toBe('Wi-Fi')
+    expect(deviceLink({ serial: 'emulator-5554', emulator: true })).toBe('emulator')
   })
 })

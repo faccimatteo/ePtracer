@@ -244,6 +244,11 @@ func TestStackOnLive(t *testing.T) {
 	if sk.types["stack"] == 0 {
 		t.Fatalf("no stack taken on an event: %v", sk.types)
 	}
+	// the app was restarted: its new process is announced at its uid switch
+	// (raw_syscalls fallback where syscalls/* tracepoints are missing)
+	if sk.types["process.start"] == 0 {
+		t.Errorf("the restarted app was not announced: %v", sk.types)
+	}
 	if out, _ := rootShell(ctx, serial, "ls /data/local/tmp | grep -c eptracer-kallsyms || true"); out != "0" {
 		t.Errorf("kallsyms copies left on the device: %s", out)
 	}
