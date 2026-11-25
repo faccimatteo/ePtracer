@@ -18,6 +18,37 @@ export function installMock() {
     ['__libc_read', 'read_body', 'handle_request', 'worker_loop', 'start_thread'],
     ['json_parse_value', 'json_parse', 'handle_request', 'worker_loop', 'start_thread'],
   ]
+  // -H: a request and, most of the time, its response
+  let hid = 0
+  const enc = (t: string) => btoa(t)
+  const calls: [string, string, string, number, string, string][] = [
+    ['POST', 'api.example.com', '/v1/auth/token', 200, '{"grant_type":"password","username":"demo"}', '{"access_token":"eyJhbGciOi…","expires_in":3600}'],
+    ['GET', 'api.example.com', '/v1/accounts?limit=20', 200, '', '{"items":[{"id":"acc_1","balance":1204.5},{"id":"acc_2","balance":88}],"next":null}'],
+    ['GET', 'cdn.example.com', '/img/logo@2x.png', 304, '', ''],
+    ['POST', 'telemetry.example.net', '/collect', 204, '{"event":"screen_view","screen":"home"}', ''],
+    ['GET', 'api.example.com', '/v1/config/flags', 404, '', '{"error":"not_found"}'],
+    ['PUT', 'api.example.com', '/v1/profile', 500, '{"name":"Demo"}', 'upstream timed out'],
+  ]
+  function httpPair(pid: number, comm: string): AnyEvent[] {
+    const [method, host, path, status, reqBody, resBody] = calls[hid % calls.length]
+    const id = ++hid * 2
+    const peer = { ip: '93.184.216.' + (hid % 200), port: 443 }
+    const req = ev('http.message', {
+      id, conn: hid, kind: 'request', proto: 'http/1.1', source: 'tls', pid, tid: pid, comm, peer, method,
+      url: 'https://' + host + path,
+      headers: [['Host', host], ['User-Agent', 'okhttp/4.12.0'], ['Accept', 'application/json'], ...(reqBody ? [['Content-Type', 'application/json'], ['Content-Length', String(reqBody.length)]] : []), ['Authorization', 'Bearer eyJhbGciOiJIUzI1NiJ9.demo']],
+      body: reqBody ? enc(reqBody) : undefined, body_len: reqBody.length, complete: true,
+    })
+    if (hid % 9 === 0) return [req] // no answer (yet)
+    const res = ev('http.message', {
+      id: id + 1, conn: hid, kind: 'response', reply_to: id, proto: 'http/1.1', source: 'tls', pid, tid: pid, comm, peer, status,
+      reason: { 200: 'OK', 204: 'No Content', 304: 'Not Modified', 404: 'Not Found', 500: 'Internal Server Error' }[status],
+      headers: [['Content-Type', resBody.startsWith('{') ? 'application/json' : 'text/plain'], ['Content-Length', String(resBody.length)], ['Server', 'nginx'], ['Cache-Control', 'no-store']],
+      body: resBody ? enc(resBody) : undefined, body_len: resBody.length, complete: true, decoded: hid % 2 === 0,
+    })
+    res.ts = req.ts + (20 + (hid % 7) * 35) * 1e6
+    return [req, res]
+  }
   const files = ['/etc/ld.so.cache', '/lib/x86_64-linux-gnu/libc.so.6', '/proc/self/status', '/etc/hosts', '/tmp/cache.db']
 
   const pf: Preflight = {
@@ -103,6 +134,7 @@ export function installMock() {
               if (n % 7 === 0) b.push(ev('log', { level: 'info', msg: `[bridge] ${n}.0 dropped: the proxy answered the app itself` }))
               else b.push(ev('log', { level: 'info', msg: `[bridge] ${n}.0 ${h}/v1/session/${n} delivered (${500 + n} bytes)` }))
               if (n % 11 === 0) b.push(ev('log', { level: 'error', msg: `[!] Splice of tracker.example.net:443: the server cannot be reached` }))
+              if (o.http && n % 2 === 0) b.push(...httpPair(25939, 'OkHttp Dispatch'))
               emit('session:events', b)
             }, 400)
           }, 600)
@@ -200,6 +232,7 @@ export function installMock() {
                   kernel: [{ addr: '0xffffffc0', sym: 'do_page_fault' }],
                   user: [{ addr: '0x7c2200', module: '/data/app/com.x/lib/arm64/libguard.so', module_off: '0x2200' }, { addr: '0x55d0b0', sym: 'worker::run()' }],
                 }))
+              if (o.http && n % 4 === 0) b.push(...httpPair(pid, 'api-server'))
               if (++n % 25 === 0) {
                 b.push(ev('process.start', { pid: pid + n, ppid: pid, comm: 'api-server', via: 'fork' }))
                 b.push(ev('process.exit', { pid: pid + n, comm: 'api-server', exit_code: 0 }))

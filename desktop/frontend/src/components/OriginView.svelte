@@ -131,12 +131,9 @@
 
 <style>
   .wrap { display: flex; flex-direction: column; flex: 1; min-height: 0; }
+  .chips :global(.chip) { font-family: var(--mono); font-size: 11.5px; }
   .chips { display: flex; flex-wrap: wrap; gap: 6px; padding: 0 14px 8px; align-items: center; }
   .chips input { margin-left: auto; width: 220px; }
-  .chip { font-size: 12px; padding: 2px 8px; border-radius: 999px; font-family: var(--mono); }
-  .chip span { color: var(--muted); margin-left: 4px; }
-  .chip.on { background: var(--accent); color: var(--accent-text); border-color: var(--accent); }
-  .chip.on span { color: inherit; }
   .split { flex: 1; display: grid; grid-template-columns: minmax(360px, 1fr) minmax(360px, 1fr); min-height: 0; border-top: 1px solid var(--border); }
   .list { overflow: auto; background: var(--panel); border-right: 1px solid var(--border); }
   .list tr { cursor: pointer; }

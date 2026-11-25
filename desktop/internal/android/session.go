@@ -26,6 +26,8 @@ type Options struct {
 	Stacks   bool `json:"stacks"`
 	// StackOn: --stack-on, see tracer.DefaultStackOn
 	StackOn string `json:"stackOn"`
+	// HTTP: -H, the app's HTTP requests and responses read inside it
+	HTTP bool `json:"http"`
 
 	// Intercept: -I, the app's HTTP(S) traffic through Proxy (HOST:PORT).
 	// A proxy on this computer's loopback is reached with adb reverse.
@@ -81,7 +83,7 @@ func (o Options) Argv() ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	if !o.Syscalls && !o.Stacks && stackOn == nil && !o.Intercept {
+	if !o.Syscalls && !o.Stacks && stackOn == nil && !o.Intercept && !o.HTTP {
 		return nil, errors.New("pick at least one of system calls, stack traces and traffic")
 	}
 	argv := []string{"-a", o.Package}
@@ -92,6 +94,9 @@ func (o Options) Argv() ([]string, error) {
 		argv = append(argv, "-s")
 	}
 	argv = append(argv, stackOn...)
+	if o.HTTP {
+		argv = append(argv, "-H")
+	}
 	if o.Intercept {
 		proxy := strings.TrimSpace(o.Proxy)
 		if proxy == "" {

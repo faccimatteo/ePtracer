@@ -4,6 +4,7 @@
   import { session } from '../lib/session.svelte'
   import { DEFAULT_STACK_ON, deviceLink } from '../lib/format'
   import type { AndroidDevice, AndroidInfo, AndroidPackage } from '../lib/types'
+  import RecordPanel from './RecordPanel.svelte'
 
   // the last proxy settings, so they need typing once (this viewer only)
   const SAVED = 'eptracer.android'
@@ -34,6 +35,7 @@
   let stacks = $state((saved.stacks as boolean) ?? false)
   let onEvents = $state((saved.onEvents as boolean) ?? false)
   let stackOn = $state((saved.stackOn as string) || DEFAULT_STACK_ON)
+  let http = $state((saved.http as boolean) ?? true)
   let intercept = $state((saved.intercept as boolean) ?? false)
   let proxy = $state((saved.proxy as string) ?? '127.0.0.1:8080')
   let serverProxy = $state((saved.serverProxy as string) ?? '')
@@ -123,14 +125,14 @@
   const local = (ep: string) => /^(127\.|localhost:|\[::1\])/.test(ep.trim())
 
   const canStart = $derived(
-    ready && !!pkg && (syscalls || stacks || onEvents || intercept) && proxyOk && serverProxyOk,
+    ready && !!pkg && (syscalls || stacks || onEvents || intercept || http) && proxyOk && serverProxyOk,
   )
 
   function start() {
     try {
       localStorage.setItem(
         SAVED,
-        JSON.stringify({ serial, pkg, syscalls, stacks, onEvents, stackOn, intercept, proxy, serverProxy: advanced ? serverProxy : '' }),
+        JSON.stringify({ serial, pkg, syscalls, stacks, onEvents, stackOn, http, intercept, proxy, serverProxy: advanced ? serverProxy : '' }),
       )
     } catch {}
     const dev = devices.find((d) => d.serial === serial)
@@ -141,6 +143,7 @@
         syscalls,
         stacks,
         stackOn: onEvents ? stackOn.trim() : '',
+        http,
         intercept,
         proxy: proxy.trim(),
         serverProxy: advanced ? serverProxy.trim() : '',
@@ -148,97 +151,100 @@
       dev?.model || serial,
     )
   }
+
+  const pkgRunning = $derived(!!pkgs.find((p) => p.name === pkg)?.running)
+  const blocker = $derived(
+    !devices.length
+      ? 'Connect a device with USB debugging on.'
+      : inspecting
+        ? 'Checking the device…'
+        : !ready
+          ? 'This device cannot trace: see the checks.'
+          : !pkg
+            ? 'Pick an app to trace.'
+            : !(syscalls || stacks || onEvents || intercept || http)
+              ? 'Turn on at least one kind of recording.'
+              : !proxyOk || !serverProxyOk
+                ? 'The proxy must be HOST:PORT.'
+                : '',
+  )
 </script>
 
-<div class="setup">
-  <!-- 1. the device -->
-  <section class="card">
-    <div class="row">
-      <h2>1 · Device</h2>
-      {#if devErr}
-        <span class="fail">{devErr}</span>
-      {:else if !devices.length}
-        <span class="muted">no device: connect one with USB debugging on, or start an emulator</span>
-      {/if}
-      <button class="right" onclick={refreshDevices}>Refresh</button>
-    </div>
-    {#if devices.length}
-      <div class="devices">
-        {#each devices as d (d.serial)}
-          <button
-            class="dev"
-            class:on={d.serial === serial}
-            disabled={d.state !== 'device'}
-            onclick={() => pickDevice(d.serial)}
-            title={d.serial}
-          >
-            <b>{d.model || d.serial}</b>
-            <span class="muted small">
-              {d.state === 'device' ? deviceLink(d) : d.state === 'unauthorized' ? 'accept the USB debugging prompt on the device' : d.state}
-            </span>
-          </button>
-        {/each}
-      </div>
-    {/if}
-    {#if inspecting}
-      <p class="muted small">Checking the device: root, ePtracer, kernel…</p>
-    {:else if info}
-      <div class="row status">
-        <span class="muted small">Android {info.android} · {info.abi} · kernel {info.kernel.split('-')[0]}</span>
-        {#if ready}
-          <span class="ok">✓ ready to trace</span>
-        {:else if !info.root}
-          <span class="fail">✕ {info.rootErr ?? 'no root'}</span>
-        {:else if info.binaryErr}
-          <span class="fail">✕ {info.binaryErr}</span>
-        {:else}
-          <span class="fail">✕ this device cannot run ePtracer</span>
-        {/if}
-        {#if info.pushed}<span class="muted small">(ePtracer installed on the device)</span>{/if}
-        {#if info.items?.length}
-          <button class="link" onclick={() => (showChecks = !showChecks)}>{showChecks ? 'hide details' : 'details'}</button>
-        {/if}
-      </div>
-      {#if showChecks && info.items}
-        <table class="checks">
-          <tbody>
-            {#each info.items as it}
-              <tr>
-                <td class={it.status}>{it.status === 'ok' ? '✓' : it.status === 'warn' ? '!' : '✕'}</td>
-                <td>{it.name}</td>
-                <td class="muted selectable">{it.detail}</td>
-              </tr>
-            {/each}
-          </tbody>
-        </table>
-      {/if}
-    {/if}
-  </section>
+<div class="page">
+  <section class="main">
+    <header>
+      <h1>Trace an Android app</h1>
+      <p class="lede">A rooted device over adb. Every process of the app is traced, the ones already running and the ones it starts later.</p>
+    </header>
 
-  <!-- 2. the app -->
-  <section class="card grow">
-    <div class="row">
-      <h2>2 · App</h2>
-      {#if pkg}<span class="mono small picked">{pkg}</span>{/if}
+    <div class="devices">
+      {#each devices as d (d.serial)}
+        <button class="dev" class:on={d.serial === serial} disabled={d.state !== 'device'} onclick={() => pickDevice(d.serial)} title={d.serial}>
+          <svg viewBox="0 0 16 16" aria-hidden="true"><rect x="4" y="1.5" width="8" height="13" rx="1.6" /><path d="M7 12.5h2" /></svg>
+          <span>
+            <b>{d.model || d.serial}</b>
+            <small>
+              {d.state === 'device' ? deviceLink(d) : d.state === 'unauthorized' ? 'accept the USB debugging prompt' : d.state}
+            </small>
+          </span>
+        </button>
+      {:else}
+        <div class="nodev">
+          {#if devErr}<span class="fail">{devErr}</span>{:else}No device. Connect one with USB debugging on, or start an emulator.{/if}
+        </div>
+      {/each}
+      <button class="ghost refresh" onclick={refreshDevices} title="Look for devices again">Refresh</button>
     </div>
-    {#if !ready}
-      <div class="empty">{inspecting ? '' : 'Pick a ready device first.'}</div>
-    {:else}
-      <div class="row">
-        <input type="search" placeholder="Search by package name" bind:value={query} />
-        <label><input type="checkbox" bind:checked={withSystem} onchange={loadPackages} /> system apps</label>
-        <button onclick={loadPackages}>Refresh</button>
-      </div>
-      {#if pkgErr}<p class="fail">{pkgErr}</p>{/if}
-      <div class="plist">
+
+    {#if inspecting}
+      <p class="status muted">Checking the device: root, ePtracer, kernel…</p>
+    {:else if info}
+      <p class="status">
+        {#if ready}
+          <span class="tag ok">Ready</span>
+        {:else if !info.root}
+          <span class="tag fail">No root</span> <span class="selectable">{info.rootErr ?? ''}</span>
+        {:else if info.binaryErr}
+          <span class="tag fail">Not ready</span> <span class="selectable">{info.binaryErr}</span>
+        {:else}
+          <span class="tag fail">Not supported</span>
+        {/if}
+        <span class="muted">Android {info.android} · {info.abi} · kernel {info.kernel.split('-')[0]}{info.pushed ? ' · ePtracer installed' : ''}</span>
+        {#if info.items?.length}
+          <button class="link" onclick={() => (showChecks = !showChecks)}>{showChecks ? 'Hide checks' : 'Show checks'}</button>
+        {/if}
+      </p>
+      {#if showChecks && info.items}
+        <div class="checks">
+          {#each info.items as it}
+            <div class="check">
+              <span class="tag {it.status}">{it.status}</span>
+              <b>{it.name}</b>
+              <span class="muted selectable">{it.detail}</span>
+            </div>
+          {/each}
+        </div>
+      {/if}
+    {/if}
+
+    <div class="toolbar">
+      <input type="search" placeholder="Search apps by package name" bind:value={query} disabled={!ready} />
+      <label class="check-inline"><input type="checkbox" class="switch" bind:checked={withSystem} onchange={loadPackages} disabled={!ready} /> System apps</label>
+      <button class="ghost" onclick={loadPackages} disabled={!ready}>Refresh</button>
+    </div>
+    {#if pkgErr}<p class="banner fail">{pkgErr}</p>{/if}
+    <div class="list">
+      {#if !ready}
+        <div class="empty">{inspecting ? '' : 'Pick a ready device first.'}</div>
+      {:else}
         <table class="grid">
-          <thead><tr><th>Package</th><th>UID</th><th></th></tr></thead>
+          <thead><tr><th>App</th><th class="uid">UID</th><th class="state">State</th></tr></thead>
           <tbody>
             {#each shown as p (p.name)}
               <tr class:sel={pkg === p.name} onclick={() => (pkg = p.name)} ondblclick={() => { pkg = p.name; if (canStart) start() }}>
-                <td class="mono">{p.name}</td>
-                <td class="mono muted">{p.uid}</td>
-                <td>
+                <td class="mono app">{p.name}</td>
+                <td class="mono muted uid">{p.uid}</td>
+                <td class="state">
                   {#if p.running}<span class="tag ok">running</span>{/if}
                   {#if p.system}<span class="tag">system</span>{/if}
                 </td>
@@ -248,122 +254,96 @@
         </table>
         {#if loadingPkgs}<div class="empty">Loading apps…</div>
         {:else if !shown.length}<div class="empty">No app matches.</div>{/if}
-      </div>
-      <p class="muted small">
-        Every process of the app is traced, the ones already running and the ones it starts later.
-        {#if pkg && !pkgs.find((p) => p.name === pkg)?.running}
-          <b>{pkg}</b> is not running: it is started as soon as tracing begins.
-        {/if}
-      </p>
-    {/if}
+      {/if}
+    </div>
   </section>
 
-  <!-- 3. what to see -->
-  <section class="card">
-    <h2>3 · What to see</h2>
-    <div class="modes">
-      <label class="mode">
-        <input type="checkbox" bind:checked={intercept} />
-        <div>
-          <b>HTTP(S) traffic in your proxy</b>
-          <span class="muted">Burp or Caido sees, holds and edits the app's requests. Certificate pinning keeps working: no CA to install.</span>
-        </div>
-      </label>
-      <label class="mode">
-        <input type="checkbox" bind:checked={syscalls} />
-        <div><b>System calls</b><span class="muted">files opened, memory mapped, processes started…</span></div>
-      </label>
-      <label class="mode">
-        <input type="checkbox" bind:checked={stacks} />
-        <div><b>Stack traces</b><span class="muted">sampled call stacks of the app's native code and the kernel</span></div>
-      </label>
-      <label class="mode">
-        <input type="checkbox" bind:checked={onEvents} />
-        <div>
-          <b>Who did it</b>
-          <span class="muted">the stack at each file open, program run, memory made executable, ptrace, connection and crash (root and debugger checks, unpacking)</span>
-          {#if onEvents}
-            <input class="mono events" type="text" bind:value={stackOn} title="system calls by name, and 'signals' for the fault signals" />
-          {/if}
-        </div>
-      </label>
-    </div>
-
-    {#if intercept}
-      <div class="proxy">
-        <label for="proxy">Proxy (as the device reaches it)</label>
-        <div class="row">
-          <input id="proxy" type="text" class="mono" class:bad={!proxyOk} bind:value={proxy} placeholder="127.0.0.1:8080" />
-          <span class="muted small">
-            {#if local(proxy)}
-              a proxy on this computer: the app maps the port to the device (adb reverse)
-            {:else}
-              a proxy on the network, e.g. this computer's Wi-Fi address and Burp's listener
+  <RecordPanel
+    targetText={pkg}
+    targetHint={!pkg ? '' : pkgRunning ? 'running: traced as it is' : 'not running: started when tracing begins'}
+    ready={canStart}
+    {blocker}
+    onstart={start}
+  >
+    <label class="opt">
+      <input type="checkbox" class="switch" bind:checked={syscalls} />
+      <span><b>System calls</b><small>Files opened, memory mapped, processes started</small></span>
+    </label>
+    <label class="opt">
+      <input type="checkbox" class="switch" bind:checked={http} />
+      <span><b>HTTP traffic</b><small>Requests and responses, TLS included, read inside the app: pinning does not matter</small></span>
+    </label>
+    <label class="opt">
+      <input type="checkbox" class="switch" bind:checked={intercept} />
+      <span>
+        <b>Through your proxy</b>
+        <small>Burp or Caido holds and edits the app's requests. TLS is spliced: pinning holds, no CA to install</small>
+        {#if intercept}
+          <span class="field">
+            <label for="proxy">Proxy, as the device reaches it</label>
+            <input id="proxy" type="text" class="mono" class:bad={!proxyOk} bind:value={proxy} placeholder="192.168.1.10:8080" />
+            <small>{local(proxy) ? 'On this computer: the port is mapped to the device (adb reverse).' : "On the network, e.g. this computer's Wi-Fi address."}</small>
+            <button class="link adv" onclick={(e) => { e.preventDefault(); advanced = !advanced }}>{advanced ? '▾' : '▸'} Servers only a proxy can reach</button>
+            {#if advanced}
+              <label for="sproxy">Server proxy (optional)</label>
+              <input id="sproxy" type="text" class="mono" class:bad={!serverProxyOk} bind:value={serverProxy} placeholder="127.0.0.1:8090" />
+              <small>For a test environment behind a VPN. It must pass TLS through untouched.</small>
             {/if}
           </span>
-        </div>
-        <button class="link" onclick={() => (advanced = !advanced)}>{advanced ? '▾' : '▸'} servers only a proxy can reach</button>
-        {#if advanced}
-          <label for="sproxy">Server proxy (optional)</label>
-          <div class="row">
-            <input id="sproxy" type="text" class="mono" class:bad={!serverProxyOk} bind:value={serverProxy} placeholder="127.0.0.1:8090" />
-            <span class="muted small">
-              for a test environment behind a VPN: ePtracer reaches the servers through it, by host name. It must let TLS through
-              untouched (Burp: TLS pass through).
-            </span>
-          </div>
         {/if}
-      </div>
-    {/if}
-
-    <div class="row end">
-      {#if session.error}<span class="fail selectable">{session.error}</span>{/if}
-      <button class="primary" disabled={!canStart} onclick={start}>Start tracing</button>
-    </div>
-  </section>
+      </span>
+    </label>
+    <label class="opt">
+      <input type="checkbox" class="switch" bind:checked={stacks} />
+      <span><b>Where time goes</b><small>Sampled stacks of the app's native code and the kernel</small></span>
+    </label>
+    <label class="opt">
+      <input type="checkbox" class="switch" bind:checked={onEvents} />
+      <span>
+        <b>Who did it</b>
+        <small>The stack at each file open, program run, memory made executable, ptrace, connection and crash</small>
+        {#if onEvents}
+          <input class="mono events" type="text" bind:value={stackOn} aria-label="Events to take the stack at" title="System calls by name, and 'signals' for the fault signals" />
+        {/if}
+      </span>
+    </label>
+  </RecordPanel>
 </div>
 
 <style>
-  .events { margin-top: 6px; width: 100%; font-size: 12px; }
-  .setup {
-    display: grid;
-    grid-template-rows: auto 1fr auto;
-    gap: 14px;
-    padding: 16px 18px;
-    min-height: 0;
-    flex: 1;
-    max-width: 1100px;
-    width: 100%;
-    margin: 0 auto;
-    overflow: auto;
-  }
-  .grow { display: flex; flex-direction: column; min-height: 220px; }
-  .row { display: flex; align-items: center; gap: 12px; margin-bottom: 10px; flex-wrap: wrap; }
-  .row h2 { margin: 0; }
-  .row.end { justify-content: flex-end; margin: 14px 0 0; }
-  .row.status { margin: 10px 0 0; }
-  .row input[type='search'] { flex: 1; min-width: 200px; }
-  .right { margin-left: auto; }
-  .small { font-size: 12.5px; }
-  .picked { color: var(--accent); }
-  button.link { background: none; border: none; color: var(--accent); padding: 0; text-align: left; }
-  .devices { display: flex; gap: 8px; flex-wrap: wrap; }
-  .dev { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; padding: 8px 14px; min-width: 180px; }
-  .dev.on { border-color: var(--accent); background: var(--row-sel); }
-  .checks { margin-top: 10px; border-collapse: collapse; font-size: 13px; }
-  .checks td { padding: 2px 12px 2px 0; }
-  .plist { flex: 1; overflow: auto; border: 1px solid var(--border); border-radius: 8px; min-height: 160px; }
-  .plist tr { cursor: pointer; }
-  .tag { font-size: 11px; padding: 1px 7px; border-radius: 999px; border: 1px solid var(--border); margin-right: 4px; }
-  .tag.ok { border-color: var(--ok); }
-  .modes { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 10px; }
-  .mode { display: flex; gap: 10px; align-items: flex-start; padding: 10px; border: 1px solid var(--border); border-radius: 8px; cursor: pointer; }
-  .mode div { display: flex; flex-direction: column; }
-  .mode span { font-size: 12.5px; }
-  .proxy { display: flex; flex-direction: column; gap: 6px; margin-top: 14px; }
-  .proxy label { font-size: 12px; color: var(--muted); }
-  .proxy .row { margin: 0; flex-wrap: nowrap; }
-  .proxy input { width: 220px; flex: none; }
-  .proxy .small { flex: 1; }
-  input.bad { border-color: var(--fail); }
+  .page { display: grid; grid-template-columns: minmax(0, 1fr) 340px; flex: 1; min-height: 0; }
+  .main { display: flex; flex-direction: column; gap: 14px; padding: 22px 24px 18px; min-width: 0; min-height: 0; }
+  .lede { margin: 6px 0 0; color: var(--ink-2); }
+  .devices { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  .dev { display: flex; align-items: center; gap: 10px; text-align: left; padding: 8px 14px 8px 10px; border-radius: var(--radius); background: var(--surface); border-color: var(--line); }
+  .dev svg { width: 20px; height: 20px; fill: none; stroke: var(--ink-3); stroke-width: 1.3; stroke-linecap: round; }
+  .dev span { display: flex; flex-direction: column; line-height: 1.3; }
+  .dev small { color: var(--ink-3); font-size: var(--t-sm); font-weight: 450; }
+  .dev.on { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); background: var(--accent-soft); }
+  .dev.on svg { stroke: var(--accent); }
+  .nodev { color: var(--ink-3); }
+  .refresh { margin-left: auto; }
+  .status { margin: 0; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .banner { margin: 0; padding: 8px 12px; border-radius: var(--radius); background: var(--fail-soft); }
+  .checks { display: flex; flex-direction: column; gap: 6px; padding: 12px 14px; background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); }
+  .check { display: grid; grid-template-columns: 52px 120px minmax(0, 1fr); gap: 10px; align-items: baseline; font-size: var(--t-sm); }
+  .check .tag { justify-self: start; }
+  .toolbar { display: flex; align-items: center; gap: 10px; }
+  .toolbar input[type='search'] { flex: 1; }
+  .check-inline { display: flex; align-items: center; gap: 7px; color: var(--ink-2); cursor: pointer; white-space: nowrap; }
+  .list { flex: 1; min-height: 160px; overflow: auto; background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); }
+  .list tr { cursor: pointer; }
+  .app { font-size: 12.5px; }
+  .uid { width: 90px; }
+  .state { width: 150px; }
+  .state .tag + .tag { margin-left: 4px; }
+  .opt { display: flex; gap: 12px; align-items: flex-start; padding: 11px 0; border-bottom: 1px solid var(--line); cursor: pointer; }
+  .opt:last-child { border-bottom: none; }
+  .opt > span { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1; }
+  .opt b { font-weight: 580; }
+  .opt small { color: var(--ink-3); font-size: var(--t-sm); line-height: 1.4; }
+  .events { margin-top: 6px; width: 100%; font-size: 11.5px; }
+  .field { display: flex; flex-direction: column; gap: 4px; margin-top: 8px; }
+  .field label { font-size: var(--t-sm); font-weight: 560; color: var(--ink-2); }
+  .field .adv { align-self: flex-start; font-size: var(--t-sm); margin-top: 4px; }
 </style>

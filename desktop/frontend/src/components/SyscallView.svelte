@@ -162,17 +162,9 @@
   .wrap { display: flex; flex-direction: column; flex: 1; min-height: 0; }
   .tools { display: flex; gap: 10px; align-items: center; padding: 10px 14px 6px; }
   .tools input[type='search'] { width: 340px; }
-  .seg { display: flex; }
-  .seg button { border-radius: 0; }
-  .seg button:first-child { border-radius: 6px 0 0 6px; }
-  .seg button:last-child { border-radius: 0 6px 6px 0; border-left: none; }
-  .seg button.on { background: var(--accent); border-color: var(--accent); color: var(--accent-text); }
   .small { font-size: 12px; }
+  .chips :global(.chip) { font-family: var(--mono); font-size: 11.5px; }
   .chips { display: flex; flex-wrap: wrap; gap: 6px; padding: 0 14px 8px; }
-  .chip { font-size: 12px; padding: 2px 8px; border-radius: 999px; font-family: var(--mono); }
-  .chip span { color: var(--muted); margin-left: 4px; }
-  .chip.on { background: var(--accent); color: var(--accent-text); border-color: var(--accent); }
-  .chip.on span { color: inherit; }
   .split { flex: 1; display: flex; min-height: 0; border-top: 1px solid var(--border); }
   .list { flex: 1; overflow: auto; position: relative; background: var(--panel); }
   .head { position: sticky; top: 0; z-index: 1; display: flex; gap: 12px; padding: 4px 12px; background: var(--panel-2); border-bottom: 1px solid var(--border); color: var(--muted); font-size: 12px; }

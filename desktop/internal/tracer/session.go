@@ -28,6 +28,9 @@ type Options struct {
 	Syscalls    bool `json:"syscalls"`
 	Stacks      bool `json:"stacks"`
 	FollowForks bool `json:"followForks"`
+	// HTTP: -H, the HTTP requests and responses, TLS included, read inside
+	// the process (http.message events)
+	HTTP bool `json:"http"`
 	// StackOn: the stack at each of these events (--stack-on), e.g.
 	// "openat,execve,signals". Empty: none.
 	StackOn string `json:"stackOn"`
@@ -96,8 +99,8 @@ func (o Options) Argv() ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	if !o.Syscalls && !o.Stacks && stackOn == nil {
-		return nil, errors.New("pick at least one of system calls and stack traces")
+	if !o.Syscalls && !o.Stacks && stackOn == nil && !o.HTTP {
+		return nil, errors.New("pick at least one of system calls, stack traces and HTTP")
 	}
 	if o.Syscalls {
 		argv = append(argv, "-S")
@@ -106,6 +109,9 @@ func (o Options) Argv() ([]string, error) {
 		argv = append(argv, "-s")
 	}
 	argv = append(argv, stackOn...)
+	if o.HTTP {
+		argv = append(argv, "-H")
+	}
 	if o.FollowForks {
 		argv = append(argv, "-F")
 	}

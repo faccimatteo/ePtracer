@@ -7,12 +7,14 @@
   import ProcessView from './ProcessView.svelte'
   import LogView from './LogView.svelte'
   import TrafficView from './TrafficView.svelte'
+  import HttpView from './HttpView.svelte'
 
-  type Tab = 'traffic' | 'syscalls' | 'stacks' | 'processes' | 'log'
+  type Tab = 'http' | 'traffic' | 'syscalls' | 'stacks' | 'processes' | 'log'
   // the tabs this session has; a recording only knows once it is loaded
   const tabs = $derived.by(() => {
     const m = session.meta
     const t: Tab[] = []
+    if (m?.http) t.push('http')
     if (m?.intercept) t.push('traffic')
     if (m?.syscalls) t.push('syscalls')
     if (m?.stacks) t.push('stacks')
@@ -29,6 +31,7 @@
       processes: session.procs.size,
       log: session.logs.length,
       traffic: session.trafficStats.requests,
+      http: session.httpList.length,
       total: session.total,
     }
   })
@@ -99,32 +102,33 @@
 
 <div class="view">
   <div class="bar">
-    <span class="pill {session.status}">
-      {#if session.status === 'authorizing'}waiting for password
-      {:else if session.status === 'starting'}starting on the device…
-      {:else if session.status === 'loading'}opening…
-      {:else if session.meta?.kind === 'recording'}recording
-      {:else if session.status === 'running'}● tracing
-      {:else if session.status === 'stopping'}stopping…
-      {:else}ended{/if}
-    </span>
-    <span class="target mono selectable" title={targetLabel}>{targetLabel}</span>
-    <span class="muted small">{num(counts.total)} events</span>
-    <div class="spacer"></div>
-    {#if saved}<span class="muted small saved selectable" title={saved}>{saved.startsWith('not saved') ? saved : 'saved to ' + saved}</span>{/if}
-    {#if session.status === 'ended' && session.meta?.kind !== 'recording' && session.total > 0}
-      <button onclick={save} title="All the events of this session, as NDJSON, to open again later">Save recording…</button>
-    {/if}
-    {#if session.command.length}
-      <button class="ghost" onclick={copyCommand} title={session.command.join(' ')}>
-        {copied ? 'copied' : 'copy command'}
-      </button>
-    {/if}
-    {#if session.status === 'ended'}
-      <button class="primary" onclick={() => session.close()}>{session.meta?.kind === 'recording' ? 'Close' : 'New session'}</button>
-    {:else if session.status !== 'loading'}
-      <button class="danger" disabled={session.status === 'stopping'} onclick={() => session.stop()}>Stop</button>
-    {/if}
+    <div class="who">
+      <span class="pill {session.status}">
+        {#if session.status === 'authorizing'}Waiting for password
+        {:else if session.status === 'starting'}Starting on the device
+        {:else if session.status === 'loading'}Opening
+        {:else if session.meta?.kind === 'recording'}Recording
+        {:else if session.status === 'running'}<span class="dot"></span>Tracing
+        {:else if session.status === 'stopping'}Stopping
+        {:else}Ended{/if}
+      </span>
+      <span class="target selectable" title={targetLabel}>{targetLabel}</span>
+      <span class="muted small tnum">{num(counts.total)} events</span>
+    </div>
+    <div class="actions">
+      {#if saved}<span class="muted small saved selectable" title={saved}>{saved.startsWith('not saved') ? saved : 'Saved to ' + saved}</span>{/if}
+      {#if session.command.length}
+        <button class="ghost" onclick={copyCommand} title={session.command.join(' ')}>{copied ? 'Copied' : 'Copy command'}</button>
+      {/if}
+      {#if session.status === 'ended' && session.meta?.kind !== 'recording' && session.total > 0}
+        <button onclick={save} title="All the events of this session, as NDJSON, to open again later">Save recording…</button>
+      {/if}
+      {#if session.status === 'ended'}
+        <button class="primary" onclick={() => session.close()}>{session.meta?.kind === 'recording' ? 'Close' : 'New session'}</button>
+      {:else if session.status !== 'loading'}
+        <button class="danger" disabled={session.status === 'stopping'} onclick={() => session.stop()}>Stop</button>
+      {/if}
+    </div>
   </div>
 
   {#if session.status === 'authorizing'}
@@ -148,6 +152,9 @@
   {/if}
 
   <div class="tabs">
+    {#if session.meta?.http}
+      <button class:active={tab === 'http'} onclick={() => (picked = 'http')}>HTTP<span class="count">{num(counts.http)}</span></button>
+    {/if}
     {#if session.meta?.intercept}
       <button class:active={tab === 'traffic'} onclick={() => (picked = 'traffic')}>Traffic<span class="count">{num(counts.traffic)}</span></button>
     {/if}
@@ -162,7 +169,8 @@
   </div>
 
   <div class="body">
-    {#if tab === 'traffic'}<TrafficView />
+    {#if tab === 'http'}<HttpView />
+    {:else if tab === 'traffic'}<TrafficView />
     {:else if tab === 'syscalls'}<SyscallView />
     {:else if tab === 'stacks'}<StackView />
     {:else if tab === 'processes'}<ProcessView />
@@ -172,21 +180,22 @@
 
 <style>
   .view { display: flex; flex-direction: column; flex: 1; min-height: 0; }
-  .bar { display: flex; align-items: center; gap: 12px; padding: 10px 18px; background: var(--panel); border-bottom: 1px solid var(--border); }
-  .spacer { flex: 1; }
-  .small { font-size: 12.5px; }
-  .target { max-width: 50vw; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .pill { font-size: 12px; padding: 2px 10px; border-radius: 999px; background: var(--panel-2); border: 1px solid var(--border); white-space: nowrap; }
-  .pill.running { color: var(--ok); border-color: var(--ok); }
-  .saved { max-width: 280px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .pill.authorizing, .pill.starting, .pill.loading, .pill.stopping { color: var(--warn); border-color: var(--warn); }
-  button.ghost { background: none; }
-  .notice { padding: 8px 18px; background: var(--panel-2); border-bottom: 1px solid var(--border); font-size: 13px; }
-  .notice.bad { color: var(--fail); }
-  .notice.upstream { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
-  .notice.upstream .muted { flex-basis: 100%; font-size: 12px; }
-  .small-btn { padding: 1px 8px; font-size: 12px; }
-  .notice pre { margin: 6px 0 0; font-family: var(--mono); font-size: 12px; white-space: pre-wrap; color: var(--text); max-height: 140px; overflow: auto; }
-  .tabs { padding: 0 12px; background: var(--panel); }
+  .bar { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 12px 18px; background: var(--surface); }
+  .who { display: flex; align-items: center; gap: 12px; min-width: 0; }
+  .actions { display: flex; align-items: center; gap: 8px; flex: none; }
+  .target { font-weight: 620; font-size: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .pill { display: inline-flex; align-items: center; gap: 6px; font-size: var(--t-xs); font-weight: 650; text-transform: uppercase; letter-spacing: 0.05em; padding: 3px 9px; border-radius: 999px; background: var(--sunken); color: var(--ink-2); white-space: nowrap; }
+  .pill.running { background: var(--ok-soft); color: var(--live); }
+  .pill.authorizing, .pill.starting, .pill.loading, .pill.stopping { background: var(--warn-soft); color: var(--warn); }
+  .dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; animation: pulse 1.6s ease-in-out infinite; }
+  @keyframes pulse { 50% { opacity: 0.3; } }
+  .saved { max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .notice { padding: 9px 18px; background: var(--surface-2); border-top: 1px solid var(--line); font-size: var(--t-md); color: var(--ink-2); }
+  .notice.bad { background: var(--fail-soft); color: var(--fail); }
+  .notice.upstream { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; background: var(--info-soft); color: var(--ink); }
+  .notice.upstream .muted { flex-basis: 100%; font-size: var(--t-sm); }
+  .small-btn { padding: 1px 8px; font-size: var(--t-sm); }
+  .notice pre { margin: 6px 0 0; font-family: var(--mono); font-size: 12px; white-space: pre-wrap; color: var(--ink); max-height: 140px; overflow: auto; }
+  .tabs { padding: 0 14px; background: var(--surface); }
   .body { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 </style>

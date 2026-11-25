@@ -82,6 +82,32 @@ export interface SessionStart extends Envelope {
   tracer_pid?: number
 }
 
+// -H: one reassembled HTTP message (request or response)
+export interface HttpMessageEvent extends Envelope {
+  type: 'http.message'
+  id: number
+  conn: number // a 64-bit id: as a JS number it is only good for display
+  stream?: number // HTTP/2 stream
+  kind: 'request' | 'response'
+  reply_to?: number // a response: the id of its request
+  proto: string // http/1.1, http/2
+  source: 'tls' | 'cleartext'
+  pid: number
+  tid: number
+  comm: string
+  peer?: { ip: string; port: number }
+  method?: string
+  url?: string
+  status?: number
+  reason?: string
+  headers: [string, string][]
+  body?: string // base64
+  body_len?: number
+  truncated?: boolean
+  complete?: boolean
+  decoded?: boolean
+}
+
 export interface SessionStop extends Envelope {
   type: 'session.stop'
   reason: string
@@ -91,6 +117,7 @@ export interface SessionStop extends Envelope {
 export type AnyEvent =
   | SyscallEvent
   | StackEvent
+  | HttpMessageEvent
   | ProcessEvent
   | LogEvent
   | SessionStart
@@ -132,6 +159,7 @@ export interface Options {
   stacks: boolean
   followForks: boolean
   stackOn: string // --stack-on, '' for none
+  http: boolean // -H
 }
 
 export interface End {
@@ -179,6 +207,7 @@ export interface AndroidOptions {
   syscalls: boolean
   stacks: boolean
   stackOn: string
+  http: boolean
   intercept: boolean
   proxy: string
   serverProxy: string
@@ -202,5 +231,6 @@ export interface SessionMeta {
   label: string
   syscalls: boolean
   stacks: boolean // a Stacks tab: sampled, or taken on events
+  http: boolean // -H: an HTTP tab
   intercept: boolean
 }

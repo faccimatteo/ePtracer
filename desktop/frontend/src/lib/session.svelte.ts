@@ -9,6 +9,7 @@ import type {
   AndroidPlan,
   AnyEvent,
   End,
+  HttpMessageEvent,
   LogEvent,
   Options,
   ProcessEvent,
@@ -30,11 +31,14 @@ import {
   type StackStat,
   type TrafficRow,
 } from './analysis'
+import { addHttp, type HttpExchange } from './http'
+export type { HttpExchange } from './http'
 export type { FileStat, FuncStat, Notable, OriginStat, StackStat, Summary, TrafficKind, TrafficRow } from './analysis'
 
 export const MAX_SYSCALLS = 200_000
 export const MAX_STACKS = 20_000
 export const MAX_LOGS = 5_000
+export const MAX_HTTP = 10_000
 
 export type Status = 'idle' | 'authorizing' | 'starting' | 'loading' | 'running' | 'stopping' | 'ended'
 
@@ -79,6 +83,10 @@ class Session {
   userStacks = new Map<string, StackStat>()
   kernelStacks = new Map<string, StackStat>()
   procs = new Map<number, ProcRow>()
+  // -H: request/response pairs by request id, and in arrival order
+  http = new Map<number, HttpExchange>()
+  httpList: HttpExchange[] = []
+  httpMessages = 0
   logs: LogEvent[] = []
   // -I: what happened to the app's connections and requests, from the log
   traffic: TrafficRow[] = []
@@ -112,6 +120,9 @@ class Session {
     this.userStacks = new Map()
     this.kernelStacks = new Map()
     this.procs = new Map()
+    this.http = new Map()
+    this.httpList = []
+    this.httpMessages = 0
     this.logs = []
     this.traffic = []
     this.trafficStats = { connections: 0, requests: 0, delivered: 0, dropped: 0, problems: 0 }
@@ -133,6 +144,7 @@ class Session {
         label: o.target === 'pid' ? `PID ${o.pid}` : [o.program, ...o.args].join(' '),
         syscalls: o.syscalls,
         stacks: o.stacks || !!o.stackOn,
+        http: o.http,
         intercept: false,
       },
       'authorizing',
@@ -150,6 +162,7 @@ class Session {
         label: `${o.package} · ${deviceLabel}`,
         syscalls: o.syscalls,
         stacks: o.stacks || !!o.stackOn,
+        http: o.http,
         intercept: o.intercept,
       },
       'starting',
@@ -165,7 +178,7 @@ class Session {
   async openRecording() {
     this.subscribe()
     this.reset()
-    this.meta = { kind: 'recording', label: '', syscalls: false, stacks: false, intercept: false }
+    this.meta = { kind: 'recording', label: '', syscalls: false, stacks: false, http: false, intercept: false }
     this.status = 'loading'
     try {
       const o = await backend.openRecording()
@@ -223,6 +236,7 @@ class Session {
         ...this.meta,
         syscalls: this.syscalls.length > 0,
         stacks: this.stackTotal > 0,
+        http: this.httpMessages > 0,
         intercept: this.traffic.length > 0,
       }
     }
@@ -247,6 +261,9 @@ class Session {
           break
         case 'stack':
           this.addStack(ev as StackEvent)
+          break
+        case 'http.message':
+          this.addHttp(ev as HttpMessageEvent)
           break
         case 'process.start':
         case 'process.exec':
@@ -297,6 +314,16 @@ class Session {
     if (this.stacks.length > MAX_STACKS) this.stacks.splice(0, this.stacks.length - MAX_STACKS + 1000)
     aggregate(ev.user ?? [], ev.pid, this.userFuncs, this.userStacks)
     aggregate(ev.kernel ?? [], ev.pid, this.kernelFuncs, this.kernelStacks)
+  }
+
+  private addHttp(ev: HttpMessageEvent) {
+    this.httpMessages++
+    const known = this.http.size
+    const x = addHttp(this.http, ev)
+    if (this.http.size > known) this.httpList.push(x)
+    if (this.httpList.length > MAX_HTTP) {
+      for (const old of this.httpList.splice(0, 1000)) this.http.delete(old.id)
+    }
   }
 
   private addTraffic(ev: LogEvent) {

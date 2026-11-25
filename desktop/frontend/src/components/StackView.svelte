@@ -131,12 +131,7 @@
   .tools { display: flex; gap: 12px; align-items: center; padding: 10px 14px; }
   .tools input { width: 260px; }
   .small { font-size: 12px; }
-  .seg { display: flex; }
-  .seg button { border-radius: 0; }
-  .seg button:first-child { border-radius: 6px 0 0 6px; }
-  .seg button:last-child { border-radius: 0 6px 6px 0; border-left: none; }
-  .cnt { opacity: 0.7; font-size: 11px; }
-  .seg button.on { background: var(--accent); border-color: var(--accent); color: var(--accent-text); }
+  .cnt { opacity: 0.75; font-size: 11px; margin-left: 4px; }
   .split { flex: 1; display: grid; grid-template-columns: minmax(380px, 1fr) minmax(380px, 1fr); min-height: 0; border-top: 1px solid var(--border); }
   .funcs { overflow: auto; background: var(--panel); border-right: 1px solid var(--border); }
   .funcs tr { cursor: pointer; }
