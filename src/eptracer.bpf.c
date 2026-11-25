@@ -6,6 +6,7 @@
 #include <bpf/bpf_core_read.h>
 #include <errno.h>
 #include <string.h>
+#include <asm/unistd.h>  /* __NR_*: the multiplexer, proc_uid_raw */
 
 #include "include/http_tracing.h"
 #include "include/http_ca_detect.h"
@@ -296,6 +297,25 @@ int proc_setuid(void *ctx)
     return proc_uid_changed();
 }
 
+/* The same where the per-syscall tracepoints do not exist (Android GKI
+ * kernels have no CONFIG_FTRACE_SYSCALLS): attached only then, it sees every
+ * syscall exit and keeps the two uid switches. */
+SEC("tracepoint/raw_syscalls/sys_exit")
+int proc_uid_raw(struct trace_event_raw_sys_exit *ctx)
+{
+    long id = ctx->id;
+
+#ifdef __NR_setresuid
+    if (id == __NR_setresuid)
+        return proc_uid_changed();
+#endif
+#ifdef __NR_setuid
+    if (id == __NR_setuid)
+        return proc_uid_changed();
+#endif
+    return 0;
+}
+
 /* --stack-on / --stack-at: what triggers a stack besides sampling */
 struct {
     __uint(type, BPF_MAP_TYPE_ARRAY);
@@ -443,8 +463,6 @@ int stack_at_probe(struct pt_regs *ctx)
 }
 
 /* Terminate ptrace-based debugger when a tentative to hook the target process is made */
-
-#include <asm/unistd.h>
 
 /* A syscall event with the common part filled: who, when, and the six raw
  * arguments (a ring buffer slot is not zeroed, the unused ones would be

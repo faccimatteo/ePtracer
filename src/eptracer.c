@@ -841,6 +841,7 @@ static void select_bpf_programs(struct eptracer_bpf *s, struct arguments *a, int
 		bpf_program__set_autoload(s->progs.proc_exec, false);
 		bpf_program__set_autoload(s->progs.proc_setresuid, false);
 		bpf_program__set_autoload(s->progs.proc_setuid, false);
+		bpf_program__set_autoload(s->progs.proc_uid_raw, false);
 	}
 	/* the syscall-entry connect redirect, only where the cgroup hook is
 	 * held exclusively (Android 15+): see http_intercept_needs_raw_redirect */
@@ -933,6 +934,7 @@ static void disable_http_autoattach(struct eptracer_bpf *skel)
 		skel->progs.proc_exec,
 		skel->progs.proc_setresuid,
 		skel->progs.proc_setuid,
+		skel->progs.proc_uid_raw,
 	};
 	size_t i = 0;
 

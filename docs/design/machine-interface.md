@@ -116,6 +116,11 @@ the structured form of today's `[bridge]` lines. `id` (`"5.3"`), `flow`, `method
 **`process.start`** / **`process.exec`** / **`process.exit`** (`--json` only): the life of
 the traced processes. `pid`, `comm`; `ppid` and `via` (`fork`, `exec`, `uid`, `existing`)
 on start; `cmdline` (array) on start and exec; `exit_code` or `signal` on exit.
+A `uid` start (an Android app process leaving zygote) is written about 300 ms after the
+switch, with the switch's `ts`, so that `comm` and `cmdline` are the app's and not
+zygote's: it can follow the process's first syscalls in the stream. Its exit, if sooner,
+writes it first. Where the kernel has no `syscalls/sys_exit_setuid` tracepoints (Android
+GKI), the switch is taken from `raw_syscalls/sys_exit`.
 
 **`check`** / **`check.summary`** (`--check --json`): one `check` per preflight line,
 `name`, `status` (`ok`/`warn`/`fail`), `detail`; then `supported`, `failures`, `warnings`,

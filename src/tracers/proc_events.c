@@ -23,6 +23,7 @@
 static struct ring_buffer *proc_rbuf;
 static pthread_t proc_thread;
 static int proc_thread_started;
+static struct bpf_link *uid_raw_link; /* see proc_uid_raw */
 /* the processes announced with process.start: open addressing, 0 is free,
  * PROC_TOMB a deleted slot */
 #define PROC_TOMB 0xffffffffu
@@ -101,16 +102,10 @@ static void proc_json_cmdline(struct json_ev *e, __u32 pid)
 	json_arr_end(e);
 }
 
-static void proc_emit_start(__u32 pid, __u32 ppid, const char *comm, const char *via, __u64 ts)
+static void proc_write_start(__u32 pid, __u32 ppid, const char *comm, const char *via, __u64 ts)
 {
 	struct json_ev e;
 
-	pthread_mutex_lock(&proc_lock);
-	if (!proc_add(pid)) {
-		pthread_mutex_unlock(&proc_lock);
-		return;
-	}
-	pthread_mutex_unlock(&proc_lock);
 	json_begin(&e, "process.start", ts);
 	json_int(&e, "pid", pid);
 	if (ppid)
@@ -122,6 +117,91 @@ static void proc_emit_start(__u32 pid, __u32 ppid, const char *comm, const char 
 	if (strcmp(via, "fork") != 0)
 		proc_json_cmdline(&e, pid);
 	json_emit(&e);
+}
+
+static void proc_emit_start(__u32 pid, __u32 ppid, const char *comm, const char *via, __u64 ts)
+{
+	pthread_mutex_lock(&proc_lock);
+	if (!proc_add(pid)) {
+		pthread_mutex_unlock(&proc_lock);
+		return;
+	}
+	pthread_mutex_unlock(&proc_lock);
+	proc_write_start(pid, ppid, comm, via, ts);
+}
+
+/*
+ * An Android app process switches to the app uid while it still is zygote's
+ * child ("main", "zygote64"): the name of the app comes a few milliseconds
+ * later. Its start is told PROC_PENDING_NS after the switch (with the
+ * switch's timestamp), its exit tells it at once.
+ */
+#define PROC_PENDING_MAX 64
+#define PROC_PENDING_NS (300ull * 1000000ull)
+static struct {
+	__u32 pid;
+	__u64 ts, due;
+	char comm[32];   /* a task comm is 16 bytes */
+} proc_pending[PROC_PENDING_MAX];
+static int proc_pending_n;
+
+static __u64 proc_mono_ns(void)
+{
+	struct timespec t;
+
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return (__u64)t.tv_sec * 1000000000ull + (__u64)t.tv_nsec;
+}
+
+/* comm from /proc, or the one the kernel reported when it is gone */
+static void proc_comm_now(__u32 pid, char *comm, size_t len)
+{
+	char path[64];
+	FILE *f;
+
+	snprintf(path, sizeof(path), "/proc/%u/comm", pid);
+	f = fopen(path, "re");
+	if (!f)
+		return;
+	if (fgets(comm, (int)len, f))
+		comm[strcspn(comm, "\n")] = '\0';
+	fclose(f);
+}
+
+/* all: every one; else the ones due, and pid's */
+static void proc_flush_pending(int all, __u32 pid)
+{
+	__u64 now = proc_mono_ns();
+	int i = 0;
+
+	while (i < proc_pending_n) {
+		if (all || proc_pending[i].pid == pid || proc_pending[i].due <= now) {
+			proc_comm_now(proc_pending[i].pid, proc_pending[i].comm, sizeof(proc_pending[i].comm));
+			proc_write_start(proc_pending[i].pid, 0, proc_pending[i].comm, "uid", proc_pending[i].ts);
+			proc_pending[i] = proc_pending[--proc_pending_n];
+		} else {
+			i++;
+		}
+	}
+}
+
+static void proc_defer_start(__u32 pid, const char *comm, __u64 ts)
+{
+	pthread_mutex_lock(&proc_lock);
+	if (!proc_add(pid)) {
+		pthread_mutex_unlock(&proc_lock);
+		return;
+	}
+	pthread_mutex_unlock(&proc_lock);
+	if (proc_pending_n == PROC_PENDING_MAX) {
+		proc_write_start(pid, 0, comm, "uid", ts);
+		return;
+	}
+	proc_pending[proc_pending_n].pid = pid;
+	proc_pending[proc_pending_n].ts = ts;
+	proc_pending[proc_pending_n].due = proc_mono_ns() + PROC_PENDING_NS;
+	snprintf(proc_pending[proc_pending_n].comm, sizeof(proc_pending[0].comm), "%s", comm);
+	proc_pending_n++;
 }
 
 static int proc_event_handler(void *ctx, void *data, size_t size)
@@ -141,7 +221,7 @@ static int proc_event_handler(void *ctx, void *data, size_t size)
 		proc_emit_start(ev->pid, ev->ppid, comm, "fork", ts);
 		break;
 	case EP_PROC_UID:
-		proc_emit_start(ev->pid, 0, comm, "uid", ts);
+		proc_defer_start(ev->pid, comm, ts);
 		break;
 	case EP_PROC_EXEC:
 		/* a -p target is a target from its exec on */
@@ -153,6 +233,7 @@ static int proc_event_handler(void *ctx, void *data, size_t size)
 		json_emit(&e);
 		break;
 	case EP_PROC_EXIT:
+		proc_flush_pending(0, ev->pid);
 		pthread_mutex_lock(&proc_lock);
 		proc_del(ev->pid);
 		pthread_mutex_unlock(&proc_lock);
@@ -248,7 +329,8 @@ static void proc_scan_existing(int uid, pid_t pid, int follow_fd)
 static void *proc_events_poll(void *unused)
 {
 	(void)unused;
-	while (!stop_requested && ring_buffer__poll(proc_rbuf, 100) >= 0) {}
+	while (!stop_requested && ring_buffer__poll(proc_rbuf, 100) >= 0)
+		proc_flush_pending(0, 0);
 	return NULL;
 }
 
@@ -274,12 +356,19 @@ static void proc_events_start(struct eptracer_bpf *s, int uid, pid_t pid, int fo
 
 	if (!bpf_program__attach(s->progs.proc_exec))
 		log_debug("[?] process.exec events are off: %s", strerror(errno));
-	/* the per-syscall tracepoints are missing on some kernels: an Android
-	 * app then shows up with its first event instead of at uid switch */
+	/* the per-syscall tracepoints are missing on some kernels (Android
+	 * GKI): then the uid switches are taken from raw_syscalls/sys_exit */
 	for (i = 0; uid >= 0 && i < sizeof(uid_progs) / sizeof(*uid_progs); i++)
-		if (!bpf_program__attach(uid_progs[i]))
+		if (!bpf_program__attach(uid_progs[i])) {
 			log_debug("[?] %s not attached: %s", bpf_program__name(uid_progs[i]),
 				  strerror(errno));
+			if (!uid_raw_link) {
+				uid_raw_link = bpf_program__attach(s->progs.proc_uid_raw);
+				if (!uid_raw_link)
+					log_info("[?] App processes are announced late: no uid switch tracepoint (%s)",
+						 strerror(errno));
+			}
+		}
 
 	proc_rbuf = ring_buffer__new(bpf_map__fd(s->maps.proc_rb), proc_event_handler, NULL, NULL);
 	if (!proc_rbuf) {
@@ -299,6 +388,8 @@ static void proc_events_start(struct eptracer_bpf *s, int uid, pid_t pid, int fo
 
 static void proc_events_stop(void)
 {
+	bpf_link__destroy(uid_raw_link);
+	uid_raw_link = NULL;
 	if (proc_thread_started) {
 		pthread_join(proc_thread, NULL);
 		proc_thread_started = 0;
@@ -307,6 +398,7 @@ static void proc_events_stop(void)
 	if (proc_rbuf) {
 		ring_buffer__consume(proc_rbuf);
 		ring_buffer__free(proc_rbuf);
+		proc_flush_pending(1, 0);
 		proc_rbuf = NULL;
 	}
 }
