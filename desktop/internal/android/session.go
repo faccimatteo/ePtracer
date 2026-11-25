@@ -214,7 +214,8 @@ func Start(o Options, sink tracer.Sink) (*tracer.Session, Plan, error) {
 		},
 		Ended: p.undo,
 	}
-	s, err := tracer.StartCommand(full, sink, hooks)
+	// an app not running is started once the tracer is ready
+	s, err := tracer.StartCommand(full, newLaunchSink(sink, o.Serial, o.Package), hooks)
 	if err != nil {
 		p.undo()
 		return nil, plan, err

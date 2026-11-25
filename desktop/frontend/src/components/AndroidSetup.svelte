@@ -249,7 +249,12 @@
         {#if loadingPkgs}<div class="empty">Loading apps…</div>
         {:else if !shown.length}<div class="empty">No app matches.</div>{/if}
       </div>
-      <p class="muted small">Every process of the app is traced, the ones already running and the ones it starts later.</p>
+      <p class="muted small">
+        Every process of the app is traced, the ones already running and the ones it starts later.
+        {#if pkg && !pkgs.find((p) => p.name === pkg)?.running}
+          <b>{pkg}</b> is not running: it is started as soon as tracing begins.
+        {/if}
+      </p>
     {/if}
   </section>
 

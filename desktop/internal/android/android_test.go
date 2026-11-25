@@ -322,3 +322,54 @@ func (s *logSink) Events(b []json.RawMessage) {
 		}
 	}
 }
+
+// An app that is not running is started by the session, once the tracer is
+// ready: its new process and its syscalls arrive with nothing done by hand.
+// EPTRACER_TEST_SERIAL=<serial> EPTRACER_TEST_PACKAGE=<app> go test ./internal/android
+func TestLaunchLive(t *testing.T) {
+	serial, pkg := os.Getenv("EPTRACER_TEST_SERIAL"), os.Getenv("EPTRACER_TEST_PACKAGE")
+	if serial == "" || pkg == "" {
+		t.Skip("EPTRACER_TEST_SERIAL / EPTRACER_TEST_PACKAGE not set")
+	}
+	ctx := context.Background()
+	if in := Inspect(ctx, serial); !in.Supported {
+		t.Fatalf("device not ready: %+v", in)
+	}
+	shell(ctx, serial, "am force-stop "+pkg)
+	sk := &launchLogSink{liveSink: liveSink{types: map[string]int{}, end: make(chan tracer.End, 1)}}
+	s, _, err := Start(Options{Serial: serial, Package: pkg, Syscalls: true}, sk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(10 * time.Second)
+	s.Stop()
+	select {
+	case <-sk.end:
+	case <-time.After(20 * time.Second):
+		t.Fatal("the session did not end after Stop")
+	}
+	sk.mu.Lock()
+	defer sk.mu.Unlock()
+	t.Logf("events %v, launch: %q", sk.types, sk.launched)
+	if !strings.Contains(sk.launched, "started it") || sk.types["process.start"] == 0 || sk.types["syscall"] == 0 {
+		t.Fatalf("the app was not started and traced: %v %q", sk.types, sk.launched)
+	}
+}
+
+type launchLogSink struct {
+	liveSink
+	launched string
+}
+
+func (s *launchLogSink) Events(b []json.RawMessage) {
+	s.liveSink.Events(b)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, r := range b {
+		var ev struct{ Type, Msg string }
+		json.Unmarshal(r, &ev)
+		if ev.Type == "log" && strings.Contains(ev.Msg, "was not running") {
+			s.launched = ev.Msg
+		}
+	}
+}
