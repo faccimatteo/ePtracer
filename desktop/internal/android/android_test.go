@@ -253,3 +253,72 @@ func TestStackOnLive(t *testing.T) {
 		t.Errorf("kallsyms copies left on the device: %s", out)
 	}
 }
+
+// Interception through a real proxy, which must have the bridge as its
+// upstream (the session logs which address): the app's requests reach the
+// proxy and their answers get back.
+// EPTRACER_TEST_SERIAL=<serial> EPTRACER_TEST_PACKAGE=<app> EPTRACER_TEST_PROXY=<host:port> go test ./internal/android
+func TestInterceptLive(t *testing.T) {
+	serial, pkg, proxy := os.Getenv("EPTRACER_TEST_SERIAL"), os.Getenv("EPTRACER_TEST_PACKAGE"), os.Getenv("EPTRACER_TEST_PROXY")
+	if serial == "" || pkg == "" || proxy == "" {
+		t.Skip("EPTRACER_TEST_SERIAL / EPTRACER_TEST_PACKAGE / EPTRACER_TEST_PROXY not set")
+	}
+	ctx := context.Background()
+	if in := Inspect(ctx, serial); !in.Supported {
+		t.Fatalf("device not ready: %+v", in)
+	}
+	sk := &logSink{liveSink: liveSink{types: map[string]int{}, end: make(chan tracer.End, 1)}}
+	s, plan, err := Start(Options{Serial: serial, Package: pkg, Intercept: true, Proxy: proxy}, sk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("command: %q, upstream %s", plan.Command, plan.Upstream)
+	shell(ctx, serial, "am force-stop "+pkg)
+	time.Sleep(2 * time.Second)
+	shell(ctx, serial, "monkey -p "+pkg+" -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1")
+	time.Sleep(8 * time.Second)
+	s.Stop()
+	select {
+	case <-sk.end:
+	case <-time.After(20 * time.Second):
+		t.Fatal("the session did not end after Stop")
+	}
+	sk.mu.Lock()
+	defer sk.mu.Unlock()
+	t.Logf("intercepted %d, queued %d, delivered %d, unreachable %d", sk.intercepted, sk.queued, sk.delivered, sk.unreachable)
+	if sk.intercepted == 0 || sk.delivered == 0 {
+		t.Fatalf("no request went through the proxy: %v", sk.types)
+	}
+	if sk.unreachable > 0 {
+		t.Errorf("the proxy was unreachable %d times", sk.unreachable)
+	}
+}
+
+// liveSink, counting what the interception log says
+type logSink struct {
+	liveSink
+	intercepted, queued, delivered, unreachable int
+}
+
+func (s *logSink) Events(b []json.RawMessage) {
+	s.liveSink.Events(b)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, r := range b {
+		var ev struct{ Type, Msg string }
+		json.Unmarshal(r, &ev)
+		if ev.Type != "log" {
+			continue
+		}
+		switch {
+		case strings.HasPrefix(ev.Msg, "[>] intercept "):
+			s.intercepted++
+		case strings.Contains(ev.Msg, "queued for the proxy"):
+			s.queued++
+		case strings.HasPrefix(ev.Msg, "[bridge] ") && strings.Contains(ev.Msg, " delivered ("):
+			s.delivered++
+		case strings.Contains(ev.Msg, "unreachable"):
+			s.unreachable++
+		}
+	}
+}

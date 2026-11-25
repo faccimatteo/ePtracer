@@ -34,7 +34,7 @@
   let stacks = $state((saved.stacks as boolean) ?? false)
   let onEvents = $state((saved.onEvents as boolean) ?? false)
   let stackOn = $state((saved.stackOn as string) || DEFAULT_STACK_ON)
-  let intercept = $state((saved.intercept as boolean) ?? true)
+  let intercept = $state((saved.intercept as boolean) ?? false)
   let proxy = $state((saved.proxy as string) ?? '127.0.0.1:8080')
   let serverProxy = $state((saved.serverProxy as string) ?? '')
   let advanced = $state(!!saved.serverProxy)

@@ -49,7 +49,11 @@ Two targets:
 - **Server proxy**: `--server-proxy`, for test environments only a proxy can
   reach (see the main README).
 - **Live tests** drive the app themselves (`monkey`, a swipe): an idle app
-  makes no system call.
+  makes no system call. `EPTRACER_TEST_SERIAL` and `EPTRACER_TEST_PACKAGE`
+  turn them on; `EPTRACER_TEST_PROXY` (a proxy the device reaches, with the
+  bridge as its upstream) adds an end-to-end interception test.
+- **Interception** is off until ticked: with no proxy listening, the app's
+  traffic would go nowhere.
 - **Traffic tab**: the interception's own account of each connection and
   request (queued, delivered, dropped, problems), from its log. The requests
   themselves are in the proxy.
