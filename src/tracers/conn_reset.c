@@ -381,13 +381,18 @@ static int conn_reset_query(const struct conn_reset_conn *c, struct conn_reset_s
 /*
  * Idle: nothing queued either way, the server spoke last, and both directions
  * have been silent long enough. tcp_info's last_data_* are "milliseconds ago".
+ *
+ * "The server spoke last" is strict: a client that reads an answer and writes
+ * its next request at once does both within the same millisecond, and equal
+ * stamps cannot tell that request in flight from an answered one. A tie is
+ * taken as busy; the next answer, received later than the request, breaks it.
  */
 static int conn_reset_idle(const struct conn_reset_snap *s)
 {
 	return s->state == CONN_RESET_TCP_ESTABLISHED &&
 	       s->rqueue == 0 && s->wqueue == 0 &&
 	       s->ti.unacked == 0 && s->ti.notsent_bytes == 0 &&
-	       s->ti.last_data_recv <= s->ti.last_data_sent &&
+	       s->ti.last_data_recv < s->ti.last_data_sent &&
 	       s->ti.last_data_recv >= CONN_RESET_QUIET_MS;
 }
 

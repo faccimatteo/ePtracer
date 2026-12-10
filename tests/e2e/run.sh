@@ -229,23 +229,38 @@ fi
 
 # ---------------------------------------------------------------- stacks on events
 # --stack-on: the stack of the file open, joined to its syscall event (same
-# tid and ts), and --stack-at alone (no -S/-s) keeps the tracer running
+# tid and ts), and --stack-at alone (no -S/-s) keeps the tracer running.
+# The shell opens the file itself (a redirection) and stays alive during the
+# sleep: a stack is symbolized through /proc/PID/maps, which is gone once the
+# process has exited, so a short-lived opener (cat) leaves its frames unnamed.
+# The final ":" keeps sh from exec'ing sleep in its place (same pid, new maps).
+# musl on x86_64 opens with open(2), not openat(2); aarch64 has no open(2).
 if want stack-on; then
-	ep_run stack-on "cat /proc/self/status" -S --stack-on openat -F --json
+	case "$(uname -m)" in
+	x86_64) on=open,openat ;;
+	*) on=openat ;;
+	esac
+	ep_run stack-on "read -r l < /proc/self/status; sleep 2; :" -S --stack-on $on -F --json
 	if [ "$APP_RC" != 0 ]; then
 		result stack-on FAIL "app exit code $APP_RC"
 	elif out="$(python3 "$here/check_json.py" "$OUT/stack-on/events.ndjson" \
-		--expect stack:trigger.syscall=openat \
+		--expect stack \
 		--expect syscall:args.filename=/proc/self/status 2>&1)" &&
 	     python3 - "$OUT/stack-on/events.ndjson" <<'PY'
 import json, sys
 ev = [json.loads(l) for l in open(sys.argv[1])]
-calls = {(e["tid"], e["ts"]) for e in ev if e["type"] == "syscall" and e["name"] == "openat"}
-stacks = [e for e in ev if e["type"] == "stack" and e.get("trigger", {}).get("syscall") == "openat"]
-if not any((s["tid"], s["ts"]) in calls for s in stacks):
-    sys.exit("no openat stack shares tid and ts with its syscall event")
-if not any(f.get("sym") for s in stacks for f in s["user"]):
-    sys.exit("no user frame of an openat stack has a symbol")
+opens = ("open", "openat")
+calls = {(e["tid"], e["ts"]) for e in ev
+         if e["type"] == "syscall" and e["name"] in opens
+         and e.get("args", {}).get("filename") == "/proc/self/status"}
+stacks = [e for e in ev if e["type"] == "stack" and e.get("trigger", {}).get("syscall") in opens]
+if not stacks:
+    sys.exit("no stack event with trigger.syscall open or openat")
+mine = [s for s in stacks if (s["tid"], s["ts"]) in calls]
+if not mine:
+    sys.exit("the open of /proc/self/status has no stack sharing its tid and ts")
+if not any(f.get("sym") for s in mine for f in s["user"]):
+    sys.exit("no user frame of the stack of that open has a symbol")
 PY
 	then
 		result stack-on PASS "$out"
