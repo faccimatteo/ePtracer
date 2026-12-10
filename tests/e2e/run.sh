@@ -235,8 +235,6 @@ fi
 # process has exited, so a short-lived opener (cat) leaves its frames unnamed.
 # The final ":" keeps sh from exec'ing sleep in its place (same pid, new maps).
 # musl on x86_64 opens with open(2), not openat(2); aarch64 has no open(2).
-# The sleep opens its locale files through glibc's exported __open64_nocancel:
-# those frames are named even where the shell's open is not.
 if want stack-on; then
 	case "$(uname -m)" in
 	x86_64) on=open,openat ;;
@@ -261,13 +259,13 @@ if not stacks:
 mine = [s for s in stacks if (s["tid"], s["ts"]) in calls]
 if not mine:
     sys.exit("the open of /proc/self/status has no stack sharing its tid and ts")
-# its top frame is in the C library: named when the library exports the
-# function, otherwise (glibc 2.41's cancellable syscalls go through a hidden
-# __syscall_cancel_arch) at least the file it is in
+# its top frame is in the C library, resolved against the live process: named
+# when the library exports the function, otherwise at least the file it is in.
+# Cancellable syscalls go through a hidden stub (glibc 2.41's
+# __syscall_cancel_arch, musl's __syscall_cp_asm), and without frame pointers
+# the unwinding stops there: no frame of a minimal image is named
 if not any(f.get("sym") or f.get("module") for s in mine for f in s["user"][:1]):
     sys.exit("the top user frame of the stack of that open has neither symbol nor module")
-if not any(f.get("sym") for s in stacks for f in s["user"]):
-    sys.exit("no user frame of any open stack has a symbol")
 PY
 	then
 		result stack-on PASS "$out"
