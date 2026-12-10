@@ -30,10 +30,14 @@ import {
   type OriginStat,
   type StackStat,
   type TrafficRow,
+  newProxyState,
+  proxyEvent,
+  RetryTracker,
+  type ProxyState,
 } from './analysis'
 import { addHttp, type HttpExchange } from './http'
 export type { HttpExchange } from './http'
-export type { FileStat, FuncStat, Notable, OriginStat, StackStat, Summary, TrafficKind, TrafficRow } from './analysis'
+export type { FileStat, FuncStat, Notable, OriginStat, ProxyState, StackStat, Summary, TrafficKind, TrafficRow } from './analysis'
 
 export const MAX_SYSCALLS = 200_000
 export const MAX_STACKS = 20_000
@@ -78,6 +82,8 @@ class Session {
   origins = new Map<string, OriginStat>()
   originTotal = 0
   stackOf = new Map<string, StackEvent>()
+  // the stacks of the requests (--stack-on http), by requestStackKey
+  httpStacks = new Map<string, StackEvent>()
   userFuncs = new Map<string, FuncStat>()
   kernelFuncs = new Map<string, FuncStat>()
   userStacks = new Map<string, StackStat>()
@@ -90,7 +96,10 @@ class Session {
   logs: LogEvent[] = []
   // -I: what happened to the app's connections and requests, from the log
   traffic: TrafficRow[] = []
-  trafficStats = { connections: 0, requests: 0, delivered: 0, dropped: 0, problems: 0 }
+  trafficStats = { connections: 0, requests: 0, delivered: 0, dropped: 0, retried: 0, problems: 0 }
+  // -I: can the proxy be reached (from the interception log)
+  proxy: ProxyState = newProxyState()
+  private retries = new RetryTracker()
   total = 0
 
   private subscribed = false
@@ -115,6 +124,7 @@ class Session {
     this.origins = new Map()
     this.originTotal = 0
     this.stackOf = new Map()
+    this.httpStacks = new Map()
     this.userFuncs = new Map()
     this.kernelFuncs = new Map()
     this.userStacks = new Map()
@@ -125,7 +135,9 @@ class Session {
     this.httpMessages = 0
     this.logs = []
     this.traffic = []
-    this.trafficStats = { connections: 0, requests: 0, delivered: 0, dropped: 0, problems: 0 }
+    this.trafficStats = { connections: 0, requests: 0, delivered: 0, dropped: 0, retried: 0, problems: 0 }
+    this.proxy = newProxyState()
+    this.retries = new RetryTracker()
     this.total = 0
     this.start = null
     this.end = null
@@ -167,6 +179,8 @@ class Session {
       },
       'starting',
       async () => {
+        // where the requests go: the same default as the tracer's bare -I
+        if (o.intercept) this.proxy = newProxyState(o.proxy.trim() || '127.0.0.1:8080')
         const plan = await backend.startAndroid(o)
         this.plan = plan
         this.command = plan.command
@@ -299,7 +313,13 @@ class Session {
     if (ev.trigger) {
       this.originTotal++
       addOrigin(this.origins, ev)
-      if (ev.trigger.kind === 'syscall') {
+      if (ev.trigger.kind === 'http') {
+        this.httpStacks.set(`${ev.pid}:${ev.ts}`, ev)
+        if (this.httpStacks.size > MAX_HTTP) {
+          const it = this.httpStacks.keys()
+          for (let i = 0; i < 1000; i++) this.httpStacks.delete(it.next().value as string)
+        }
+      } else if (ev.trigger.kind === 'syscall') {
         this.stackOf.set(eventKey(ev.tid, ev.ts), ev)
         // the oldest go first (a Map keeps insertion order)
         if (this.stackOf.size > MAX_STACKS) {
@@ -327,9 +347,25 @@ class Session {
   }
 
   private addTraffic(ev: LogEvent) {
+    if (proxyEvent(this.proxy, ev)) {
+      if (this.proxy.status === 'down') this.proxy.failSeen = Date.now()
+      else if (this.proxy.recovered === ev.ts) this.proxy.recoveredSeen = Date.now()
+    }
     const kind = trafficKind(ev)
     if (!kind) return
     const st = this.trafficStats
+    // a request the app sent again on a new connection: its first copy was
+    // not lost
+    const retriedSeq = this.retries.see(ev)
+    if (retriedSeq != null) {
+      const row = this.traffic.find((r) => r.seq === retriedSeq)
+      if (row && row.kind === 'dropped') {
+        row.kind = 'retried'
+        row.text += '  (sent again by the app on a new connection)'
+        st.dropped--
+        st.retried++
+      }
+    }
     if (kind === 'connection') st.connections++
     else if (kind === 'request') st.requests++
     else if (kind === 'delivered') st.delivered++

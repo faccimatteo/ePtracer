@@ -22,7 +22,7 @@ export function isUnnamed(name: string): boolean {
   return name.startsWith('[') && name.endsWith(']')
 }
 
-function basename(p: string): string {
+export function basename(p: string): string {
   // "base.apk!/lib/arm64-v8a/libfoo.so" (in an APK) as well as a path
   return p.split(/[/!]/).pop() || p
 }
@@ -62,6 +62,8 @@ export function triggerLabel(t: StackTrigger): string {
       return t.signal ?? `signal ${t.sig ?? '?'}`
     case 'probe':
       return t.at ? `${basename(t.at.replace(/\+[^+]*$/, ''))}+${t.at.split('+').pop()}` : 'probe'
+    case 'http':
+      return 'HTTP request'
   }
 }
 

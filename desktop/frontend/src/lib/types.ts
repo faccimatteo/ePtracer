@@ -34,7 +34,7 @@ export interface Frame {
 // Why a stack was taken, when not by sampling (--stack-on, --stack-at). A
 // stack on a system call has the timestamp and tid of its syscall event.
 export interface StackTrigger {
-  kind: 'syscall' | 'signal' | 'probe'
+  kind: 'syscall' | 'signal' | 'probe' | 'http'
   syscall?: string
   nr?: number
   signal?: string
@@ -42,6 +42,8 @@ export interface StackTrigger {
   code?: number
   to?: number // the pid the signal went to
   at?: string // the --stack-at probe, FILE+OFFSET
+  proto?: string // http: http/1.1 or h2
+  conn?: number // http: the connection, as in http.message
 }
 
 export interface StackEvent extends Envelope {
@@ -106,6 +108,9 @@ export interface HttpMessageEvent extends Envelope {
   truncated?: boolean
   complete?: boolean
   decoded?: boolean
+  // a request: the ts of the stack taken when it was sent (--stack-on http),
+  // to find it with pid
+  stack_ts?: number
 }
 
 export interface SessionStop extends Envelope {

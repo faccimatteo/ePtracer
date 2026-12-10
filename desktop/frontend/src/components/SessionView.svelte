@@ -92,6 +92,34 @@
     }
   }
 
+  // -I: an alert while the proxy refuses connections, shown for a while after
+  // each failure, and a word when it answers again
+  const ALERT_MS = 12_000
+  let now = $state(Date.now())
+  $effect(() => {
+    const t = setInterval(() => (now = Date.now()), 1000)
+    return () => clearInterval(t)
+  })
+  const proxy = $derived.by(() => {
+    session.version
+    return { ...session.proxy }
+  })
+  const live = $derived(session.status === 'running' && session.meta?.kind !== 'recording')
+  const proxyDown = $derived(live && proxy.status === 'down' && now - proxy.failSeen < ALERT_MS)
+  const proxyBack = $derived(live && proxy.status === 'ok' && proxy.recovered > 0 && now - proxy.recoveredSeen < 6000)
+  let dismissedAt = $state(0) // the failure the user closed the alert on
+  const showDown = $derived(proxyDown && dismissedAt !== proxy.failures)
+
+  // what each tab shows, for whoever opens it for the first time
+  const about: Record<Tab, string> = {
+    http: 'Every request the app sent and the response it got, read inside the app (TLS included). Pick one for its headers and body.',
+    traffic: 'What happened to each connection and request on its way through your proxy, step by step: handed to the proxy, then delivered to the server or not.',
+    syscalls: 'The system calls the target made: files opened, memory mapped, processes started, network.',
+    stacks: 'Where the target spends its time (sampled stacks), and which code triggered each recorded event.',
+    processes: 'The processes of the target: started, replaced by another program, ended.',
+    log: "ePtracer's own messages: what it set up, and anything that went wrong.",
+  }
+
   let copied = $state(false)
   async function copyCommand() {
     await backend.copy(session.command.join(' '))
@@ -114,6 +142,19 @@
       </span>
       <span class="target selectable" title={targetLabel}>{targetLabel}</span>
       <span class="muted small tnum">{num(counts.total)} events</span>
+      {#if session.meta?.intercept && proxy.addr}
+        <span
+          class="proxy {proxy.status}"
+          title={proxy.status === 'down'
+            ? `The proxy at ${proxy.addr} cannot be reached: requests do not go through it`
+            : proxy.status === 'ok'
+              ? `Requests go through the proxy at ${proxy.addr}`
+              : `No request has gone through the proxy at ${proxy.addr} yet`}
+        >
+          <span class="pdot"></span>Proxy {proxy.addr}
+          <span class="pstate">{proxy.status === 'down' ? 'unreachable' : proxy.status === 'ok' ? 'connected' : 'waiting'}</span>
+        </span>
+      {/if}
     </div>
     <div class="actions">
       {#if saved}<span class="muted small saved selectable" title={saved}>{saved.startsWith('not saved') ? saved : 'Saved to ' + saved}</span>{/if}
@@ -134,12 +175,31 @@
   {#if session.status === 'authorizing'}
     <div class="notice">Confirm with your password in the system dialog to start tracing.</div>
   {/if}
+  {#if showDown}
+    <div class="alert" role="alert">
+      <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1.5 15 14H1L8 1.5Z" /><path d="M8 6v3.5M8 11.6v.1" /></svg>
+      <div class="atext">
+        <b>Your proxy cannot be reached: requests are not going through it</b>
+        <span>
+          ePtracer could not connect to <code class="selectable">{proxy.addr}</code> from the device, so the app's
+          requests are stopped and fail instead of reaching the servers. Check that the proxy is running and listens
+          on that address and port (on all interfaces, not only 127.0.0.1), and that the device can reach it.
+        </span>
+        <span class="muted small">{num(proxy.failures)} {proxy.failures === 1 ? 'connection' : 'connections'} refused so far</span>
+      </div>
+      <button class="ghost small-btn" onclick={() => (dismissedAt = proxy.failures)} title="Hide until the next failure">Hide</button>
+    </div>
+  {:else if proxyBack}
+    <div class="alert ok" role="status">
+      <b>The proxy answers again</b> <span>Requests go through {proxy.addr} from now on.</span>
+    </div>
+  {/if}
   {#if session.plan?.upstream && session.status !== 'ended'}
     <div class="notice upstream">
-      In your proxy, set the <b>upstream proxy</b> for destination <code>*</code> to
+      One step in your proxy: set its <b>upstream proxy</b>, for every host (<code>*</code>), to
       <code class="selectable">{session.plan.upstream}</code>
       <button class="ghost small-btn" onclick={() => backend.copy(session.plan?.upstream ?? '')}>copy</button>
-      <span class="muted">Burp: Settings › Network › Connections › Upstream proxy servers. Without it the proxy answers the app itself and the requests never reach the servers.</span>
+      <span class="muted">It is in the proxy's network or connection settings. Without it, the proxy answers the app itself and the requests never reach the servers.</span>
     </div>
   {/if}
   {#if session.end}
@@ -153,10 +213,10 @@
 
   <div class="tabs">
     {#if session.meta?.http}
-      <button class:active={tab === 'http'} onclick={() => (picked = 'http')}>HTTP<span class="count">{num(counts.http)}</span></button>
+      <button class:active={tab === 'http'} onclick={() => (picked = 'http')} title={about.http}>HTTP<span class="count">{num(counts.http)}</span></button>
     {/if}
     {#if session.meta?.intercept}
-      <button class:active={tab === 'traffic'} onclick={() => (picked = 'traffic')}>Traffic<span class="count">{num(counts.traffic)}</span></button>
+      <button class:active={tab === 'traffic'} onclick={() => (picked = 'traffic')} title={about.traffic}>Proxy<span class="count">{num(counts.traffic)}</span></button>
     {/if}
     {#if session.meta?.syscalls}
       <button class:active={tab === 'syscalls'} onclick={() => (picked = 'syscalls')}>System calls<span class="count">{num(counts.syscalls)}</span></button>
@@ -167,6 +227,8 @@
     <button class:active={tab === 'processes'} onclick={() => (picked = 'processes')}>Processes<span class="count">{counts.processes}</span></button>
     <button class:active={tab === 'log'} onclick={() => (picked = 'log')}>Log<span class="count">{counts.log}</span></button>
   </div>
+
+  <p class="about">{about[tab]}</p>
 
   <div class="body">
     {#if tab === 'http'}<HttpView />
@@ -197,5 +259,21 @@
   .small-btn { padding: 1px 8px; font-size: var(--t-sm); }
   .notice pre { margin: 6px 0 0; font-family: var(--mono); font-size: 12px; white-space: pre-wrap; color: var(--ink); max-height: 140px; overflow: auto; }
   .tabs { padding: 0 14px; background: var(--surface); }
+  .about { margin: 0; padding: 8px 18px; font-size: var(--t-sm); color: var(--ink-3); background: var(--surface); border-bottom: 1px solid var(--line); }
+  .proxy { display: inline-flex; align-items: center; gap: 6px; font-size: var(--t-sm); padding: 2px 9px; border-radius: 999px; background: var(--sunken); color: var(--ink-2); white-space: nowrap; font-family: var(--mono); font-size: 11.5px; }
+  .pstate { font-family: var(--sans); font-weight: 600; }
+  .pdot { width: 7px; height: 7px; border-radius: 50%; background: var(--ink-3); }
+  .proxy.ok { background: var(--ok-soft); color: var(--ok); }
+  .proxy.ok .pdot { background: var(--ok); }
+  .proxy.down { background: var(--fail-soft); color: var(--fail); }
+  .proxy.down .pdot { background: var(--fail); animation: pulse 1.2s ease-in-out infinite; }
+  .alert { display: flex; gap: 12px; align-items: flex-start; padding: 12px 18px; background: var(--fail-soft); color: var(--fail); border-top: 1px solid color-mix(in srgb, var(--fail) 30%, transparent); border-bottom: 1px solid color-mix(in srgb, var(--fail) 30%, transparent); }
+  .alert svg { width: 18px; height: 18px; flex: none; margin-top: 1px; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linejoin: round; stroke-linecap: round; }
+  .atext { display: flex; flex-direction: column; gap: 3px; flex: 1; min-width: 0; }
+  .atext b { font-size: var(--t-lg); }
+  .atext span { color: var(--ink); }
+  .atext span.muted { color: var(--ink-3); }
+  .alert.ok { background: var(--ok-soft); color: var(--ok); padding: 9px 18px; align-items: baseline; gap: 8px; }
+  .alert.ok span { color: var(--ink); }
   .body { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 </style>

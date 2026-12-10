@@ -103,7 +103,7 @@ export function summarize(sum: Summary, ev: SyscallEvent) {
   }
 }
 
-export type TrafficKind = 'connection' | 'request' | 'delivered' | 'dropped' | 'problem' | 'info'
+export type TrafficKind = 'connection' | 'request' | 'delivered' | 'dropped' | 'retried' | 'problem' | 'info'
 
 export interface TrafficRow {
   ts: number
@@ -120,8 +120,11 @@ export function trafficKind(ev: LogEvent): TrafficKind | null {
   const splice = /Splice of|Interception of|cannot reach the proxy|did not answer the CONNECT|refused the tunnel/i.test(m)
   if (!bridge && !splice) return null
   // "no captured key" is not one: the keys usually follow ("came late")
-  if (ev.level === 'error' || /cannot be reached|did not answer|refused the tunnel/.test(m)) return 'problem'
+  if (ev.level === 'error' || /cannot be reached|did not answer|refused the tunnel|proxy \S+ unreachable/.test(m)) return 'problem'
   if (/queued for the proxy/.test(m)) return 'request'
+  // the proxy forwarding a request already settled: the same request again,
+  // not one more lost
+  if (/refused: (the app abandoned it|already delivered)/.test(m)) return 'info'
   if (/ delivered/.test(m)) return 'delivered'
   if (/dropped|abandoned|refused|not delivered/.test(m)) return 'dropped'
   return 'info'
@@ -190,4 +193,87 @@ export function addOrigin(origins: Map<string, OriginStat>, ev: StackEvent) {
 /** The key joining a syscall event and the stack taken on it */
 export function eventKey(tid: number, ts: number): string {
   return `${tid}:${ts}`
+}
+
+/** Whether the proxy of an interception (-I) can be reached, from its log */
+export interface ProxyState {
+  addr: string // HOST:PORT, as the session was started with or as the log says
+  status: 'waiting' | 'ok' | 'down' // waiting: no request has gone through yet
+  failures: number // connections to it that failed, in all
+  lastFail: number // ts (ns) of the latest failure, 0: none
+  recovered: number // ts (ns) it became reachable again after failing, 0: never
+  // the same two moments on this computer's clock (ms), as the events came:
+  // the device's clock may be off, an alert lasts a while from now
+  failSeen: number
+  recoveredSeen: number
+}
+
+export function newProxyState(addr = ''): ProxyState {
+  return { addr, status: 'waiting', failures: 0, lastFail: 0, recovered: 0, failSeen: 0, recoveredSeen: 0 }
+}
+
+/**
+ * Follows the proxy from the interception log: a connection to it refused or
+ * unanswered puts it down, a request delivered through it puts it back up.
+ * Returns whether the state changed.
+ */
+export function proxyEvent(p: ProxyState, ev: LogEvent): boolean {
+  const m = ev.msg
+  const down =
+    /proxy (\S+) unreachable/.exec(m) ??
+    /(cannot reach the proxy|did not answer the CONNECT|refused the tunnel)/i.exec(m)
+  if (down && (m.startsWith('[bridge]') || /Splice of|Interception of|proxy/i.test(m))) {
+    if (down[1] && /:\d+$/.test(down[1])) p.addr = down[1]
+    p.status = 'down'
+    p.failures++
+    p.lastFail = ev.ts
+    return true
+  }
+  if (m.startsWith('[bridge]') && / delivered \(/.test(m)) {
+    if (p.status === 'ok') return false
+    if (p.status === 'down') p.recovered = ev.ts
+    p.status = 'ok'
+    return true
+  }
+  return false
+}
+
+/**
+ * Requests the app sent again, on a new connection, right after giving up on
+ * them: an HTTP/1.1 connection the server had closed while idle, found dead
+ * when reused. The first copy is "abandoned", the second is delivered: the
+ * request did reach the server. Keyed by method and URL, as the log has them.
+ */
+export class RetryTracker {
+  private keyOf = new Map<string, string>() // bridge request id -> METHOD url
+  private gaveUp = new Map<string, { ts: number; seq: number }>() // key -> the abandon
+  static readonly WINDOW_NS = 3e9
+
+  /**
+   * Returns, for a "queued" line, the seq of the abandon it retries (its row
+   * becomes "retried"), and records what it needs from the other lines.
+   */
+  see(ev: LogEvent): number | null {
+    const q = /^\[bridge\] (\d+\.\d+) (?:(\S+) )?(\S+) queued for the proxy/.exec(ev.msg)
+    if (q) {
+      const key = `${q[2] ?? ''} ${q[3]}`
+      this.keyOf.set(q[1], key)
+      if (this.keyOf.size > 4096) this.keyOf.delete(this.keyOf.keys().next().value as string)
+      const a = this.gaveUp.get(key)
+      if (a && ev.ts - a.ts <= RetryTracker.WINDOW_NS) {
+        this.gaveUp.delete(key)
+        return a.seq
+      }
+      return null
+    }
+    const ab = /^\[bridge\] (\d+\.\d+) abandoned/.exec(ev.msg)
+    if (ab) {
+      const key = this.keyOf.get(ab[1])
+      if (key) {
+        this.gaveUp.set(key, { ts: ev.ts, seq: ev.seq })
+        if (this.gaveUp.size > 1024) this.gaveUp.delete(this.gaveUp.keys().next().value as string)
+      }
+    }
+    return null
+  }
 }

@@ -21,40 +21,53 @@
     if (follow && list) queueMicrotask(() => list && (list.scrollTop = list.scrollHeight))
   })
 
-  const labels: [TrafficKind, string][] = [
-    ['connection', 'connections'],
-    ['request', 'requests to the proxy'],
-    ['delivered', 'answers delivered'],
-    ['dropped', 'dropped or refused'],
-    ['problem', 'problems'],
+  // what each line says happened, in words
+  const labels: [TrafficKind, string, string][] = [
+    ['connection', 'connections', 'Connections the app opened, taken through the proxy'],
+    ['request', 'sent to the proxy', 'Requests handed to your proxy'],
+    ['delivered', 'reached the server', 'Requests the proxy let through, delivered to the server'],
+    ['retried', 'sent again by the app', 'The app gave up on a dead connection and sent the same request on a new one: it did reach the server'],
+    ['dropped', 'not delivered', 'Requests that never reached the server: the app gave up on them, or the proxy dropped them'],
+    ['problem', 'problems', 'Errors: the proxy or a server could not be reached'],
   ]
+  const badge: Record<TrafficKind, string> = {
+    connection: 'Connection',
+    request: 'To proxy',
+    delivered: 'Delivered',
+    retried: 'Retried',
+    dropped: 'Not delivered',
+    problem: 'Problem',
+    info: '',
+  }
   const statOf = (k: TrafficKind) =>
     ({ connection: data.stats.connections, request: data.stats.requests, delivered: data.stats.delivered,
-       dropped: data.stats.dropped, problem: data.stats.problems, info: 0 })[k]
+       retried: data.stats.retried, dropped: data.stats.dropped, problem: data.stats.problems, info: 0 })[k]
 </script>
 
 <div class="wrap">
   <div class="tools">
-    {#each labels as [k, l]}
-      <button class="stat {k}" class:on={only === k} onclick={() => (only = only === k ? null : k)}>
-        <b>{num(statOf(k))}</b> {l}
-      </button>
+    {#each labels as [k, l, help]}
+      {#if k !== 'retried' || statOf(k)}
+        <button class="chip stat {k}" class:on={only === k} title={help} onclick={() => (only = only === k ? null : k)}>
+          <b>{num(statOf(k))}</b> {l}
+        </button>
+      {/if}
     {/each}
     <input type="search" placeholder="Filter: host, path…" bind:value={query} />
-    <label><input type="checkbox" bind:checked={follow} /> follow</label>
+    <label class="follow"><input type="checkbox" class="switch" bind:checked={follow} /> Follow</label>
   </div>
   <div class="list mono selectable" bind:this={list}>
     {#each data.rows as r (r.seq)}
       <div class="r {r.kind}">
         <span class="muted t">{clock(r.ts)}</span>
-        <span class="k">{r.kind === 'connection' ? 'conn' : r.kind === 'request' ? 'req' : r.kind === 'delivered' ? 'ok' : r.kind === 'dropped' ? 'drop' : r.kind === 'problem' ? '!' : ''}</span>
+        <span class="k">{#if badge[r.kind]}<span class="tag {r.kind}">{badge[r.kind]}</span>{/if}</span>
         <span class="x">{r.text}</span>
       </div>
     {/each}
     {#if !data.rows.length}
       <div class="empty">
         {session.status === 'running'
-          ? 'Waiting for the app to connect… Use the app: its connections and requests appear here, and the requests in your proxy.'
+          ? 'Waiting for the app to connect. Use the app: each connection and request appears here as it goes through your proxy.'
           : 'No traffic.'}
       </div>
     {/if}
@@ -65,19 +78,25 @@
   .wrap { display: flex; flex-direction: column; flex: 1; min-height: 0; }
   .tools { display: flex; gap: 8px; align-items: center; padding: 10px 14px; flex-wrap: wrap; }
   .tools input[type='search'] { width: 240px; margin-left: auto; }
-  .stat { font-size: 12.5px; padding: 3px 10px; border-radius: 999px; }
-  .stat.on { border-color: var(--accent); background: var(--row-sel); }
-  .stat.delivered b { color: var(--ok); }
+  .stat b { font-variant-numeric: tabular-nums; }
+  .stat.delivered b, .stat.retried b { color: var(--ok); }
   .stat.dropped b { color: var(--warn); }
   .stat.problem b { color: var(--fail); }
+  .stat.on b { color: inherit; }
+  .follow { display: flex; gap: 7px; align-items: center; color: var(--ink-2); cursor: pointer; font-family: var(--sans); }
   .list { flex: 1; overflow: auto; background: var(--panel); border-top: 1px solid var(--border); padding: 4px 0; }
   .r { display: flex; gap: 10px; padding: 2px 14px; white-space: nowrap; }
   .r:hover { background: var(--row-hover); }
   .t { flex: none; }
-  .k { width: 34px; flex: none; font-size: 11px; color: var(--muted); padding-top: 1px; }
+  .k { width: 96px; flex: none; }
+  .k .tag { font-family: var(--sans); }
+  .tag.connection { background: var(--info-soft); color: var(--info); }
+  .tag.request { background: var(--sunken); color: var(--ink-2); }
+  .tag.delivered, .tag.retried { background: var(--ok-soft); color: var(--ok); }
+  .tag.dropped { background: var(--warn-soft); color: var(--warn); }
+  .tag.problem { background: var(--fail-soft); color: var(--fail); }
   .x { overflow: hidden; text-overflow: ellipsis; }
-  .r.delivered .k { color: var(--ok); }
-  .r.dropped .k, .r.dropped .x { color: var(--warn); }
-  .r.problem .k, .r.problem .x { color: var(--fail); }
+  .r.dropped .x { color: var(--warn); }
+  .r.problem .x { color: var(--fail); }
   .r.connection .x { font-weight: 600; }
 </style>

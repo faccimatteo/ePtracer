@@ -8,7 +8,7 @@ Two targets:
 
 - **This computer** (Linux): a running process or a program to start.
 - **Android device** (rooted, over adb): an app by package. Its HTTP(S)
-  traffic can go through your proxy (Burp, Caido) with TLS spliced, so
+  traffic can go through your HTTP proxy with TLS spliced, so
   certificate pinning keeps working and no CA has to be installed.
 
 ## How it works

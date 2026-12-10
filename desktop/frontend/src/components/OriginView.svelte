@@ -1,15 +1,14 @@
 <script lang="ts">
   // Stacks taken on events (--stack-on): which code made each system call or
   // raised each signal, grouped by code path.
-  import { clock, frameName, frameWhere, num, stackAtSpec } from '../lib/format'
+  import { clock, frameName, num } from '../lib/format'
   import { session, type OriginStat } from '../lib/session.svelte'
-  import type { Frame } from '../lib/types'
+  import Frames from './Frames.svelte'
 
   let label = $state<string | null>(null) // null: every event kind
   let query = $state('')
   let picked = $state<string | null>(null)
   let showKernel = $state(false)
-  let copied = $state<string | null>(null)
 
   const data = $derived.by(() => {
     session.version
@@ -37,17 +36,6 @@
     )
   }
 
-  async function copy(spec: string) {
-    try {
-      await navigator.clipboard.writeText(spec)
-      copied = spec
-      setTimeout(() => (copied = null), 1500)
-    } catch {
-      copied = null
-    }
-  }
-
-  const userFrames = (f: Frame[]) => f.filter((x, i) => !(i === f.length - 1 && /^0x0*$/.test(x.addr)))
 </script>
 
 <div class="wrap">
@@ -94,20 +82,7 @@
           <p class="small muted">code {ev.trigger.code} · sent to {ev.trigger.to}</p>
         {/if}
         <h3>User stack <span class="muted small">(latest, innermost first)</span></h3>
-        <ol class="frames mono selectable">
-          {#each userFrames(ev.user ?? []) as f}
-            {@const spec = stackAtSpec(f)}
-            <li class:unnamed={!f.sym}>
-              <span class="fn" title={f.module ?? f.addr}>{frameName(f)}</span>
-              {#if frameWhere(f)}<span class="muted small"> {frameWhere(f)}</span>{/if}
-              {#if !f.sym && spec}
-                <button class="tiny" title="Copies --stack-at {spec}: a stack each time this code runs" onclick={() => copy(spec)}>
-                  {copied === spec ? 'copied' : '--stack-at'}
-                </button>
-              {/if}
-            </li>
-          {/each}
-        </ol>
+        <Frames frames={ev.user ?? []} />
         {#if ev.kernel?.length}
           <button class="link" onclick={() => (showKernel = !showKernel)}>
             {showKernel ? 'Hide' : 'Show'} the kernel stack ({ev.kernel.length})
@@ -147,8 +122,6 @@
   .frames { margin: 0 0 10px; padding: 0; list-style: none; font-size: 12px; }
   .frames li { padding: 1px 0 1px 10px; border-left: 2px solid var(--border); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .frames li:first-child { font-weight: 600; }
-  .frames li.unnamed .fn { color: var(--muted); }
-  .tiny { font-size: 11px; padding: 0 6px; margin-left: 6px; }
   .link { background: none; border: none; padding: 0; color: var(--accent); font-size: 12px; }
   .empty { padding: 20px; color: var(--muted); }
 </style>

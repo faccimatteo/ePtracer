@@ -55,7 +55,7 @@ func TestArgv(t *testing.T) {
 		t.Fatalf("stacks on events alone: %q", got)
 	}
 	o = Options{Package: "com.x.y", HTTP: true}
-	if got, _ := o.Argv(); strings.Join(got, " ") != "-a com.x.y -H --json" {
+	if got, _ := o.Argv(); strings.Join(got, " ") != "-a com.x.y --stack-on http -H --json" {
 		t.Fatalf("http alone: %q", got)
 	}
 	bad := []Options{

@@ -1,6 +1,7 @@
 // -H: requests and responses, paired into exchanges, and their bodies made
 // readable.
-import type { HttpMessageEvent } from './types'
+import { basename } from './format'
+import type { Frame, HttpMessageEvent, StackEvent } from './types'
 
 export interface HttpExchange {
   id: number // the request's id (or the response's, for a lone response)
@@ -139,4 +140,49 @@ export function curlOf(x: HttpExchange): string {
   if (b.kind === 'text' || b.kind === 'json') parts.push('--data-raw', sq(b.kind === 'json' ? JSON.stringify(JSON.parse(b.text)) : b.text))
   else if (b.kind === 'binary') parts.push('# binary body left out')
   return parts.join(' ')
+}
+
+// What a request goes through on its way out, whoever sent it: the TLS
+// library, HTTP client libraries, the C library and the language runtime.
+const PLUMBING_FILE = [
+  /^lib(ssl|crypto|boringssl|gnutls|nss3|ssl3|nspr4|mbedtls|wolfssl|nghttp2|curl)([-_.].*)?$/,
+  /^lib(javacrypto|conscrypt|cronet|stable_cronet|monochrome)/,
+  /^lib(c|pthread|dl|m)([-.].*)?\.so/,
+  /^ld-/,
+  /^libart/,
+  /^boot[^/]*\.(oat|odex)$/,
+]
+const PLUMBING_SYM = /^(crypto\/tls|net\/http|net\.|bufio\.|internal\/poll|runtime\.|syscall\.|SSL_|ssl3?_|BIO_|bssl::)/
+
+/** a frame in code every request goes through, not the code that sent it */
+export function isPlumbing(f: Frame): boolean {
+  if (f.module && PLUMBING_FILE.some((re) => re.test(basename(f.module!)))) return true
+  return !!f.sym && PLUMBING_SYM.test(f.sym)
+}
+
+export interface RequestOrigin {
+  name: string // the function, or the file when the frame has no symbol
+  file?: string // the file it is in (basename)
+  index: number // its position in the stack, innermost first
+}
+
+/**
+ * Where a request came from: the innermost frame of its stack that is not
+ * plumbing (TLS, HTTP client, libc, runtime), and has a file or a name. Code
+ * with neither (JIT code, anonymous memory) is skipped: it would name nothing.
+ */
+export function requestOrigin(st: StackEvent | undefined): RequestOrigin | null {
+  const frames = st?.user ?? []
+  for (let i = 0; i < frames.length; i++) {
+    const f = frames[i]
+    if (isPlumbing(f) || (!f.sym && !f.module)) continue
+    const file = f.module ? basename(f.module) : undefined
+    return { name: f.sym ?? file!, file, index: i }
+  }
+  return null
+}
+
+/** the key of the stack of a request, as session.httpStacks holds it */
+export function requestStackKey(m: HttpMessageEvent | undefined): string | null {
+  return m?.stack_ts ? `${m.pid}:${m.stack_ts}` : null
 }

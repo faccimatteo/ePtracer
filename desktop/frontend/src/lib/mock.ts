@@ -39,7 +39,18 @@ export function installMock() {
       headers: [['Host', host], ['User-Agent', 'okhttp/4.12.0'], ['Accept', 'application/json'], ...(reqBody ? [['Content-Type', 'application/json'], ['Content-Length', String(reqBody.length)]] : []), ['Authorization', 'Bearer eyJhbGciOiJIUzI1NiJ9.demo']],
       body: reqBody ? enc(reqBody) : undefined, body_len: reqBody.length, complete: true,
     })
-    if (hid % 9 === 0) return [req] // no answer (yet)
+    // the stack of the code that sent it (--stack-on http)
+    const stack = ev('stack', {
+      pid, tid: pid, cpu: 0, trigger: { kind: 'http', proto: 'http/1.1', conn: hid }, kernel: [],
+      user: [
+        { addr: '0x7f01', sym: 'SSL_write', module: '/usr/lib/libssl.so.3' },
+        { addr: '0x7f02', sym: 'Curl_ossl_send', module: '/usr/lib/libcurl.so.4' },
+        { addr: '0x5501', sym: ['fetch_accounts', 'login', 'upload_events', 'refresh_config'][hid % 4], module: '/opt/app/client' },
+        { addr: '0x5502', sym: 'main', module: '/opt/app/client' },
+      ],
+    })
+    ;(req as { stack_ts?: number }).stack_ts = stack.ts
+    if (hid % 9 === 0) return [stack, req] // no answer (yet)
     const res = ev('http.message', {
       id: id + 1, conn: hid, kind: 'response', reply_to: id, proto: 'http/1.1', source: 'tls', pid, tid: pid, comm, peer, status,
       reason: { 200: 'OK', 204: 'No Content', 304: 'Not Modified', 404: 'Not Found', 500: 'Internal Server Error' }[status],
@@ -47,7 +58,7 @@ export function installMock() {
       body: resBody ? enc(resBody) : undefined, body_len: resBody.length, complete: true, decoded: hid % 2 === 0,
     })
     res.ts = req.ts + (20 + (hid % 7) * 35) * 1e6
-    return [req, res]
+    return [stack, req, res]
   }
   const files = ['/etc/ld.so.cache', '/lib/x86_64-linux-gnu/libc.so.6', '/proc/self/status', '/etc/hosts', '/tmp/cache.db']
 
@@ -131,6 +142,13 @@ export function installMock() {
               const b: AnyEvent[] = []
               if (n % 4 === 1) b.push(ev('log', { level: 'info', msg: `[>] intercept ${h}:443  TLS  pid=25939 comm=OkHttp  via splice` }))
               b.push(ev('log', { level: 'info', msg: `[bridge] ${n}.0 POST ${h}/v1/session/${n} queued for the proxy` }))
+              // ?mock&proxydown: a proxy that is not listening yet, for the first 20 s
+              if (location.search.includes('proxydown') && n < 50) {
+                b.push(ev('log', { level: 'info', msg: `[bridge] ${n}: proxy ${o.proxy || '127.0.0.1:8080'} unreachable (connect: Connection refused), connection closed` }))
+                b.push(ev('log', { level: 'info', msg: `[bridge] ${n}.0 abandoned by the app` }))
+                emit('session:events', b)
+                return
+              }
               if (n % 7 === 0) b.push(ev('log', { level: 'info', msg: `[bridge] ${n}.0 dropped: the proxy answered the app itself` }))
               else b.push(ev('log', { level: 'info', msg: `[bridge] ${n}.0 ${h}/v1/session/${n} delivered (${500 + n} bytes)` }))
               if (n % 11 === 0) b.push(ev('log', { level: 'error', msg: `[!] Splice of tracker.example.net:443: the server cannot be reached` }))

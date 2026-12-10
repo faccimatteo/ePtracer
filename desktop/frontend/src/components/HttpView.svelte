@@ -3,9 +3,21 @@
   // process (TLS included).
   import { backend } from '../lib/backend'
   import { clock, num } from '../lib/format'
-  import { bodyView, bytesLabel, curlOf, header, statusClass, type HttpExchange } from '../lib/http'
+  import {
+    bodyView,
+    bytesLabel,
+    curlOf,
+    header,
+    isPlumbing,
+    requestOrigin,
+    requestStackKey,
+    statusClass,
+    type HttpExchange,
+    type RequestOrigin,
+  } from '../lib/http'
   import { session } from '../lib/session.svelte'
-  import type { HttpMessageEvent } from '../lib/types'
+  import type { HttpMessageEvent, StackEvent } from '../lib/types'
+  import Frames from './Frames.svelte'
 
   type StatusFilter = 'all' | 'ok' | 'info' | 'warn' | 'fail' | 'pending'
   let query = $state('')
@@ -14,28 +26,42 @@
   let side = $state<'request' | 'response'>('request')
   let follow = $state(true)
   let copied = $state('')
+  let showStack = $state(false)
   let list: HTMLDivElement | undefined = $state()
 
   const data = $derived.by(() => {
     session.version
     const q = query.trim().toLowerCase()
     const counts: Record<StatusFilter, number> = { all: 0, ok: 0, info: 0, warn: 0, fail: 0, pending: 0 }
-    const rows: HttpExchange[] = []
+    const rows: (HttpExchange & { origin: RequestOrigin | null })[] = []
     for (const x of session.httpList) {
       const c = statusClass(x.res?.status) as StatusFilter
-      if (q && !`${x.method} ${x.host}${x.path} ${x.comm} ${x.res?.status ?? ''}`.toLowerCase().includes(q)) continue
+      // a fresh object, so the row redraws when a response or a stack arrives
+      const row = { ...x, origin: requestOrigin(stackOf(x)) }
+      if (q && !`${x.method} ${x.host}${x.path} ${x.comm} ${row.origin?.name ?? ''} ${x.res?.status ?? ''}`.toLowerCase().includes(q)) continue
       counts.all++
       counts[c]++
-      if (status === 'all' || status === c) rows.push(x)
+      if (status === 'all' || status === c) rows.push(row)
     }
-    // fresh objects, so rows redraw when a response arrives
-    return { rows: rows.slice(-3000).map((x) => ({ ...x })), counts }
+    return { rows: rows.slice(-3000), counts }
   })
 
   const sel = $derived.by(() => {
     session.version
     return pickedId == null ? null : (session.http.get(pickedId) ?? null)
   })
+  // the stack taken when the request was sent (--stack-on http)
+  function stackOf(x: HttpExchange): StackEvent | undefined {
+    const k = requestStackKey(x.req)
+    return k ? session.httpStacks.get(k) : undefined
+  }
+  const selStack = $derived.by(() => {
+    session.version
+    return sel ? stackOf(sel) : undefined
+  })
+  const selOrigin = $derived<RequestOrigin | null>(requestOrigin(selStack))
+  const fromTitle = (o: RequestOrigin | null, x: HttpExchange) =>
+    (o ? `sent from ${o.name}${o.file && o.file !== o.name ? ' in ' + o.file : ''} · ` : '') + `thread ${x.comm} · PID ${x.pid}`
   const msg = $derived<HttpMessageEvent | undefined>(side === 'request' ? sel?.req : sel?.res)
   const body = $derived(bodyView(msg))
 
@@ -74,7 +100,7 @@
         <button class="chip" class:on={status === k} onclick={() => (status = k)}>{label}<span>{num(data.counts[k])}</span></button>
       {/each}
     </div>
-    <input type="search" placeholder="Filter: host, path, method, status, process" bind:value={query} />
+    <input type="search" placeholder="Filter: host, path, method, status, sending code" bind:value={query} />
     <label class="follow"><input type="checkbox" class="switch" bind:checked={follow} /> Follow</label>
   </div>
 
@@ -82,7 +108,7 @@
     <div class="list" bind:this={list} onwheel={() => (follow = false)}>
       <table class="grid">
         <thead>
-          <tr><th class="t">Time</th><th class="m">Method</th><th>Host and path</th><th class="s">Status</th><th class="n">Size</th><th class="p">Process</th></tr>
+          <tr><th class="t">Time</th><th class="m">Method</th><th>Host and path</th><th class="s">Status</th><th class="n">Size</th><th class="p">From</th></tr>
         </thead>
         <tbody>
           {#each data.rows as x (x.id)}
@@ -96,7 +122,9 @@
                 {#if x.res?.status}<span class="tag {statusClass(x.res.status)}">{x.res.status}</span>{:else}<span class="muted">…</span>{/if}
               </td>
               <td class="n mono muted">{size(x.res)}</td>
-              <td class="p muted" title="PID {x.pid}">{x.comm}</td>
+              <td class="p" title={fromTitle(x.origin, x)}>
+                {#if x.origin}<span class="mono org">{x.origin.name}</span>{:else}<span class="muted">{x.comm}</span>{/if}
+              </td>
             </tr>
           {/each}
         </tbody>
@@ -142,6 +170,28 @@
             {/if}
           </div>
         </div>
+
+        {#if sel.req?.stack_ts}
+          <div class="sent">
+            <span class="label">Sent from</span>
+            {#if selStack}
+              {#if selOrigin}
+                <span class="mono selectable org">{selOrigin.name}</span>
+                {#if selOrigin.file && selOrigin.file !== selOrigin.name}<span class="muted small">in {selOrigin.file}</span>{/if}
+              {:else}
+                <span class="muted small">only TLS and runtime code on the stack</span>
+              {/if}
+              <button class="link" onclick={() => (showStack = !showStack)}>
+                {showStack ? 'Hide' : 'Show'} the stack ({selStack.user?.length ?? 0})
+              </button>
+            {:else}
+              <span class="muted small">the stack has not arrived yet</span>
+            {/if}
+          </div>
+          {#if showStack && selStack}
+            <Frames frames={selStack.user ?? []} mark={selOrigin?.index ?? -1} dim={isPlumbing} />
+          {/if}
+        {/if}
 
         {#if msg}
           <h3>Headers <span class="cnt">{msg.headers?.length ?? 0}</span></h3>
@@ -194,7 +244,12 @@
   .m { width: 74px; }
   .s { width: 70px; }
   .n { width: 70px; text-align: right; }
-  .p { width: 130px; max-width: 130px; overflow: hidden; text-overflow: ellipsis; }
+  .p { width: 170px; max-width: 170px; overflow: hidden; text-overflow: ellipsis; }
+  .org { font-size: 11.5px; color: var(--ink); }
+  .sent { display: flex; flex-wrap: wrap; gap: 4px 8px; align-items: baseline; padding: 10px 0 8px; border-bottom: 1px solid var(--line); margin-bottom: 4px; }
+  .sent .label { font-size: var(--t-xs); font-weight: 600; text-transform: uppercase; letter-spacing: 0.06em; color: var(--ink-3); }
+  .sent .org { font-weight: 600; word-break: break-all; }
+  .sent .link { margin-left: auto; font-size: var(--t-sm); }
   .url { max-width: 0; width: 100%; overflow: hidden; text-overflow: ellipsis; }
   .host { color: var(--ink); }
   .path { color: var(--ink-3); }

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
-import { addHttp, bodyView, bytesLabel, curlOf, splitUrl, statusClass, type HttpExchange } from './http'
-import type { HttpMessageEvent } from './types'
+import { addHttp, bodyView, bytesLabel, curlOf, isPlumbing, requestOrigin, requestStackKey, splitUrl, statusClass, type HttpExchange } from './http'
+import type { Frame, HttpMessageEvent, StackEvent } from './types'
 
 // the shape of real -H events (an Android app's TLS traffic)
 const msg = (o: Partial<HttpMessageEvent>): HttpMessageEvent => ({
@@ -56,5 +56,33 @@ describe('curl', () => {
     expect(curlOf(x)).toBe(
       `curl -X POST 'https://api.example.com/v1/login' -H 'Content-Type: application/json' --data-raw '{"user":"it'\\''s me"}'`,
     )
+  })
+
+  it('names the code that sent a request, past TLS, libc and the runtime', () => {
+    const st = (user: Frame[]): StackEvent => ({ v: 1, seq: 1, ts: 5, type: 'stack', pid: 7, tid: 8, cpu: 0, kernel: [], user })
+    const f = (sym: string | undefined, module: string): Frame => ({ addr: '0x1', sym, module, module_off: sym ? undefined : '0x40' })
+    // a native client: libssl, then the program's own function
+    const native = st([f('SSL_write', '/usr/lib/libssl.so.3'), f('Curl_ossl_send', '/usr/lib/libcurl.so.4'), f('fetch_quote', '/opt/app/quoter'), f('main', '/opt/app/quoter')])
+    expect(requestOrigin(native)).toEqual({ name: 'fetch_quote', file: 'quoter', index: 2 })
+    // a Java app: Conscrypt and ART, then the app's compiled code, without symbols
+    const java = st([
+      f(undefined, '/apex/com.android.conscrypt/lib64/libjavacrypto.so'),
+      f(undefined, '/system/framework/arm64/boot-framework.oat'),
+      { addr: '0x7a00' }, // JIT code: no file, no name
+      f(undefined, '/data/app/~~x==/com.example-y==/oat/arm64/base.odex'),
+      f('art_quick_invoke_stub', '/apex/com.android.art/lib64/libart.so'),
+    ])
+    expect(requestOrigin(java)).toEqual({ name: 'base.odex', file: 'base.odex', index: 3 })
+    // Go: the transport's goroutine only
+    const go = st([f('crypto/tls.(*Conn).Write', '/bin/srv'), f('net/http.(*persistConn).writeLoop', '/bin/srv'), f('runtime.goexit', '/bin/srv')])
+    expect(requestOrigin(go)).toBeNull()
+    expect(requestOrigin(undefined)).toBeNull()
+    expect(isPlumbing(f(undefined, '/lib/x86_64-linux-gnu/libc.so.6'))).toBe(true)
+    expect(isPlumbing(f('sendRequest', '/opt/app/client'))).toBe(false)
+  })
+
+  it('keys a request by the stack taken when it was sent', () => {
+    expect(requestStackKey(msg({ pid: 7, stack_ts: 1795516080125454701 }))).toBe('7:' + 1795516080125454701)
+    expect(requestStackKey(msg({}))).toBeNull()
   })
 })

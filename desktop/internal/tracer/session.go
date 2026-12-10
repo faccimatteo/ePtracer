@@ -55,6 +55,24 @@ func StackOnArgs(list string) ([]string, error) {
 	return []string{"--stack-on", l}, nil
 }
 
+// StackOnHTTP adds "http" to a --stack-on argument when HTTP is recorded: the
+// stack of the code that sent each request, which is what the HTTP view shows
+// as where it came from. It costs one stack per request.
+func StackOnHTTP(stackOn []string, http bool) []string {
+	if !http {
+		return stackOn
+	}
+	if stackOn == nil {
+		return []string{"--stack-on", "http"}
+	}
+	for _, s := range strings.Split(stackOn[1], ",") {
+		if s == "http" {
+			return stackOn
+		}
+	}
+	return []string{stackOn[0], stackOn[1] + ",http"}
+}
+
 // Argv turns the options into ePtracer's command line (without the binary).
 func (o Options) Argv() ([]string, error) {
 	var argv []string
@@ -108,7 +126,7 @@ func (o Options) Argv() ([]string, error) {
 	if o.Stacks {
 		argv = append(argv, "-s")
 	}
-	argv = append(argv, stackOn...)
+	argv = append(argv, StackOnHTTP(stackOn, o.HTTP)...)
 	if o.HTTP {
 		argv = append(argv, "-H")
 	}

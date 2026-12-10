@@ -277,7 +277,7 @@
       <input type="checkbox" class="switch" bind:checked={intercept} />
       <span>
         <b>Through your proxy</b>
-        <small>Burp or Caido holds and edits the app's requests. TLS is spliced: pinning holds, no CA to install</small>
+        <small>Your HTTP proxy shows, holds and edits the app's requests. TLS is spliced: pinning holds, no CA to install</small>
         {#if intercept}
           <span class="field">
             <label for="proxy">Proxy, as the device reaches it</label>

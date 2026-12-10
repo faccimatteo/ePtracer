@@ -93,7 +93,7 @@ func (o Options) Argv() ([]string, error) {
 	if o.Stacks {
 		argv = append(argv, "-s")
 	}
-	argv = append(argv, stackOn...)
+	argv = append(argv, tracer.StackOnHTTP(stackOn, o.HTTP)...)
 	if o.HTTP {
 		argv = append(argv, "-H")
 	}

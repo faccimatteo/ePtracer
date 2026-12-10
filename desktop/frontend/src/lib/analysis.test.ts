@@ -6,6 +6,9 @@ import {
   newSummary,
   summarize,
   trafficKind,
+  newProxyState,
+  proxyEvent,
+  RetryTracker,
   trafficText,
   type FuncStat,
   type OriginStat,
@@ -88,6 +91,7 @@ describe('traffic', () => {
       ['[bridge] 1.0 internetbankingtest.example.com/SMAP/getServiceConfigurationPublic delivered (575 bytes)', 'info', 'delivered'],
       ['[bridge] 1.0 dropped: the proxy answered the app itself', 'info', 'dropped'],
       ['[bridge] 2.0 abandoned by the app', 'info', 'dropped'],
+      ['[bridge] 3: proxy 192.168.0.20:8080 unreachable (connect 192.168.0.20:8080: Connection refused), connection closed', 'info', 'problem'],
       ['[bridge] 1 graph.example.com: no captured key opens its records (TLS 1.3, ...)', 'info', 'info'],
       ['[!] Splice of tracker.example.net:443: the server cannot be reached', 'error', 'problem'],
       ['[bridge] 1: the keys came late, records are opened from now on', 'info', 'info'],
@@ -158,4 +162,35 @@ describe('devices', () => {
     expect(deviceLink({ serial: 'adb-0A1B2C3D4E5F-x._adb-tls-connect._tcp' })).toBe('Wi-Fi')
     expect(deviceLink({ serial: 'emulator-5554', emulator: true })).toBe('emulator')
   })
+
+describe('proxy', () => {
+  const at = (msg: string, ts: number, seq = ts) => ({ ...log(msg, 'info'), ts, seq })
+  it('is down while it refuses connections, back up at the next delivery', () => {
+    const p = newProxyState('192.168.0.20:8080')
+    expect(p.status).toBe('waiting')
+    expect(proxyEvent(p, at('[bridge] 3: proxy 192.168.0.20:8080 unreachable (connect 192.168.0.20:8080: Connection refused), connection closed', 10))).toBe(true)
+    expect(proxyEvent(p, at('[bridge] 4: proxy 192.168.0.20:8080 unreachable (connect 192.168.0.20:8080: Connection refused), connection closed', 20))).toBe(true)
+    expect(p).toMatchObject({ status: 'down', failures: 2, lastFail: 20, recovered: 0 })
+    expect(proxyEvent(p, at('[bridge] 5.0 POST api.example.com/v1/login queued for the proxy', 30))).toBe(false)
+    expect(proxyEvent(p, at('[bridge] 5.0 api.example.com/v1/login delivered (512 bytes)', 40))).toBe(true)
+    expect(p).toMatchObject({ status: 'ok', recovered: 40 })
+    expect(proxyEvent(p, at('[bridge] 5.1 api.example.com/v1/me delivered (90 bytes)', 50))).toBe(false)
+  })
+
+  it('takes a request sent again on a new connection for one, not a loss', () => {
+    const r = new RetryTracker()
+    const url = 'chat.example.com/api/agents?…'
+    expect(r.see(at(`[bridge] 110.1 GET ${url} queued for the proxy`, 1e9, 1))).toBeNull()
+    expect(r.see(at('[bridge] 110.1 abandoned by the app', 1.06e9, 2))).toBeNull()
+    expect(r.see(at(`[bridge] 112.0 GET ${url} queued for the proxy`, 1.09e9, 3))).toBe(2)
+    // the same request much later is a new one
+    expect(r.see(at('[bridge] 113.0 abandoned by the app', 2e9, 4))).toBeNull()
+    expect(r.see(at(`[bridge] 120.1 GET ${url} queued for the proxy`, 9e9, 5))).toBeNull()
+  })
+
+  it('does not count a late copy from the proxy as one more lost request', () => {
+    expect(trafficKind(log('[bridge] GET chat.example.com/api/agents refused: the app abandoned it', 'info'))).toBe('info')
+    expect(trafficKind(log('[bridge] 2.0 refused: already delivered (duplicate)', 'info'))).toBe('info')
+  })
+})
 })
