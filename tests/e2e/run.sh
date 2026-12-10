@@ -235,6 +235,8 @@ fi
 # process has exited, so a short-lived opener (cat) leaves its frames unnamed.
 # The final ":" keeps sh from exec'ing sleep in its place (same pid, new maps).
 # musl on x86_64 opens with open(2), not openat(2); aarch64 has no open(2).
+# The sleep opens its locale files through glibc's exported __open64_nocancel:
+# those frames are named even where the shell's open is not.
 if want stack-on; then
 	case "$(uname -m)" in
 	x86_64) on=open,openat ;;
@@ -259,8 +261,13 @@ if not stacks:
 mine = [s for s in stacks if (s["tid"], s["ts"]) in calls]
 if not mine:
     sys.exit("the open of /proc/self/status has no stack sharing its tid and ts")
-if not any(f.get("sym") for s in mine for f in s["user"]):
-    sys.exit("no user frame of the stack of that open has a symbol")
+# its top frame is in the C library: named when the library exports the
+# function, otherwise (glibc 2.41's cancellable syscalls go through a hidden
+# __syscall_cancel_arch) at least the file it is in
+if not any(f.get("sym") or f.get("module") for s in mine for f in s["user"][:1]):
+    sys.exit("the top user frame of the stack of that open has neither symbol nor module")
+if not any(f.get("sym") for s in stacks for f in s["user"]):
+    sys.exit("no user frame of any open stack has a symbol")
 PY
 	then
 		result stack-on PASS "$out"
@@ -447,10 +454,12 @@ except Exception as e:
 			result intercept-reset FAIL "the origin saw the in-flight request $SLOW_SEEN times"
 		elif ! grep -q 'Closed 1 connection' "$R/eptracer.log"; then
 			result intercept-reset FAIL "the pre-existing connection was not closed once idle"
-		elif ! grep -q 'request GET /ep-pre-2' "$OUT/proxy-mitm.log"; then
-			result intercept-reset FAIL "the proxy never saw the request made after the reset"
-		elif [ "$PRE2_SEEN" != 1 ]; then
-			result intercept-reset FAIL "the origin saw the request after the reset $PRE2_SEEN times"
+		elif [ "$(grep -c 'request GET /ep-pre-2' "$OUT/proxy-mitm.log")" != 1 ]; then
+			result intercept-reset FAIL "the proxy did not see the request made after the reset exactly once"
+		elif [ "$PRE2_SEEN" != 0 ]; then
+			# the proxy (no --upstream) answers it itself: the origin seeing
+			# it means it went around the proxy
+			result intercept-reset FAIL "the request after the reset reached the origin directly $PRE2_SEEN times"
 		else
 			result intercept-reset PASS "in-flight request untouched and sent once, idle connection closed, client reconnected through the proxy"
 		fi

@@ -604,18 +604,23 @@ int sys_enter_multiplexer(struct trace_event_raw_sys_enter *ctx)
 #endif
 
 #ifdef __NR_open
+        /* open(filename, flags, mode): what musl and static binaries call
+         * on x86_64, where it still exists */
         case __NR_open:
-        {
-            __u32 flags, mode;
-            char filename[MAX_BUF_SIZE + 1] = {0};
-            flags = ctx->args[1];
-            mode = ctx->args[2];
-            ret = bpf_probe_read_user(filename, MAX_BUF_SIZE, (void*)ctx->args[0]);
-            if (ret < 0) return 0;
-            filename[MAX_BUF_SIZE] = 0;
-            bpf_printk("open(filename=\"%s\", flags=\"%lu\", mode=\"%lu\")", "", flags, mode);
+            ev = syscall_ev_reserve(ctx, pid, ts);
+            if (!ev) return 0;
+            ret = bpf_probe_read_user(ev->str1, MAX_BUF_SIZE, (void*)ctx->args[0]);
+            if (ret < 0) {
+                bpf_ringbuf_discard(ev, 0);
+                return 0;
+            }
+            ev->str1[MAX_BUF_SIZE] = 0;
+            ev->type = EVENT_OPEN;
+            ev->pid = pid;
+            ev->args[1] = ctx->args[1];
+            ev->args[2] = ctx->args[2];
+            bpf_ringbuf_submit(ev, 0);
             break;
-        }
 #endif
 
 #ifdef __NR_mmap

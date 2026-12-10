@@ -58,12 +58,13 @@ export function summarize(sum: Summary, ev: SyscallEvent) {
   sum.perSecond.set(sec, (sum.perSecond.get(sec) ?? 0) + 1)
   const a = ev.args ?? {}
   switch (ev.name) {
+    case 'open':
     case 'openat': {
       const path = typeof a.filename === 'string' ? a.filename : null
       if (!path) break
       let f = sum.files.get(path)
       if (!f) {
-        f = { path, opens: 0, writes: 0, pids: new Set(), first: ev.ts, relative: a.dfd !== -100 && !path.startsWith('/') }
+        f = { path, opens: 0, writes: 0, pids: new Set(), first: ev.ts, relative: ev.name === 'openat' && a.dfd !== -100 && !path.startsWith('/') }
         sum.files.set(path, f)
       }
       f.opens++

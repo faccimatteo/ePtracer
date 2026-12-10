@@ -107,7 +107,7 @@ export function syscallArgs(ev: SyscallEvent): string {
   return Object.entries(a)
     .map(([k, v]) => {
       if (v === null || v === undefined) return `${k}=?`
-      if (k === 'flags' && ev.name === 'openat' && typeof v === 'number') return `${k}=${openFlags(v)}`
+      if (k === 'flags' && (ev.name === 'open' || ev.name === 'openat') && typeof v === 'number') return `${k}=${openFlags(v)}`
       if (k === 'prot' && typeof v === 'number') return `${k}=${prot(v)}`
       if (k === 'dfd' && v === -100) return `${k}=AT_FDCWD`
       if (typeof v === 'string' && !v.startsWith('0x')) return `${k}=${JSON.stringify(v)}`

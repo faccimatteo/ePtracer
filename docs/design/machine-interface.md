@@ -66,7 +66,8 @@ logs), `nothing_to_trace`, `check`, `error` (with `error`, the last error logged
 
 **`syscall`**: `pid`, `name`, `args` as an object with typed values (`fd` int, `filename`
 string, `addr` as a `"0x..."` string, `flags` int), plus `raw`, the six raw arguments. It
-covers the same set of syscalls `-S` traces today.
+covers the same set of syscalls `-S` traces today; on x86_64 that includes `open`, which musl
+and static binaries still call instead of `openat`.
 
 **`stack`**: `pid`, `tid`, `cpu`, `kernel` and `user`, both lists of frames
 `{"addr":"0x...","sym":"name","off":"0x..","module":"/path","file":"...","line":N,"inlined":[...]}`.

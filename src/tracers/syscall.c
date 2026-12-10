@@ -196,6 +196,7 @@ static void syscall_event_json(const struct syscall_event_t *ev)
 		[EVENT_CHOWN] = "chown", [EVENT_MOUNT] = "mount", [EVENT_UMOUNT] = "umount",
 		[EVENT_IOCTL] = "ioctl", [EVENT_SETUID] = "setuid", [EVENT_SETGID] = "setgid",
 		[EVENT_CAPSET] = "capset", [EVENT_PRCTL] = "prctl", [EVENT_KEYCTL] = "keyctl",
+		[EVENT_OPEN] = "open",
 	};
 	const __u64 *a = ev->args;
 	struct json_ev e;
@@ -243,6 +244,11 @@ static void syscall_event_json(const struct syscall_event_t *ev)
 		sys_json_str(&e, "filename", ev->str1);
 		json_int(&e, "flags", (int)a[2]);
 		json_int(&e, "mode", (int)a[3]);
+		break;
+	case EVENT_OPEN:
+		sys_json_str(&e, "filename", ev->str1);
+		json_int(&e, "flags", (int)a[1]);
+		json_int(&e, "mode", (int)a[2]);
 		break;
 	case EVENT_MMAP:
 		json_hex(&e, "addr", a[0]);
@@ -351,6 +357,10 @@ static int syscall_event_handler(void *ctx, void *data, size_t size)
         case EVENT_OPENAT:
             snprintf(metric, sizeof(metric), "eptracer{pid=\"%d\", syscall=\"openat\", fd=\"%d\", filename=\"%s\", flags=\"%d\", mode=\"%d\"} %ld", 
                      ev->pid, (int)ev->args[0], ev->str1, (int)ev->args[2], (int)ev->args[3], microseconds);
+            break;
+        case EVENT_OPEN:
+            snprintf(metric, sizeof(metric), "eptracer{pid=\"%d\", syscall=\"open\", filename=\"%s\", flags=\"%d\", mode=\"%d\"} %ld",
+                     ev->pid, ev->str1, (int)ev->args[1], (int)ev->args[2], microseconds);
             break;
         case EVENT_MMAP:
             snprintf(metric, sizeof(metric), "eptracer{pid=\"%d\", syscall=\"mmap\", addr=\"%p\", length=\"%lu\", prot=\"%d\", flags=\"%d\", fd=\"%d\", off=\"%lu\"} %ld", 
