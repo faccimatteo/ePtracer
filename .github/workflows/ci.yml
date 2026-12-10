@@ -9,7 +9,9 @@ name: ci
 #   android  emulator, one API level each, 30..36 (30 has kernel 5.4, 31/32 no
 #            BTF: those must be refused)
 #
-# A v* tag publishes the binaries as a GitHub release once everything passed.
+# The desktop app is built for Linux, macOS and Windows with those binaries
+# embedded. A v* tag publishes the binaries and the desktop packages as a
+# GitHub release once everything passed.
 
 on:
   push:
@@ -77,6 +79,122 @@ jobs:
         with:
           name: dist-${{ matrix.arch }}
           path: dist/
+          if-no-files-found: error
+
+  # The desktop app for each OS, with the Android binaries of `build` embedded.
+  # Processes of this computer can be traced on Linux only (eBPF): there the
+  # package also carries the local tracer. macOS and Windows trace Android
+  # devices. Unsigned: macOS asks to confirm the first opening, Windows
+  # SmartScreen too.
+  desktop:
+    name: desktop ${{ matrix.os }}
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: linux-x86_64,  runner: ubuntu-24.04,     platform: linux/amd64,      arch: x86_64 }
+          - { os: linux-aarch64, runner: ubuntu-24.04-arm, platform: linux/arm64,      arch: aarch64 }
+          - { os: macos,         runner: macos-15,         platform: darwin/universal }
+          - { os: windows,       runner: windows-2025,     platform: windows/amd64 }
+    runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        shell: bash
+        working-directory: desktop
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        with:
+          go-version-file: desktop/go.mod
+          cache-dependency-path: desktop/go.sum
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: desktop/frontend/package-lock.json
+
+      - name: System libraries (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libgtk-3-dev libwebkit2gtk-4.1-dev >/dev/null
+
+      - name: NSIS (Windows installer)
+        if: runner.os == 'Windows'
+        run: |
+          if ! command -v makensis >/dev/null; then
+            choco install nsis -y --no-progress
+            echo 'C:\Program Files (x86)\NSIS' >> "$GITHUB_PATH"
+          fi
+
+      - name: Frontend checks
+        working-directory: desktop/frontend
+        run: |
+          npm ci
+          npm run check
+          npm test
+
+      - name: Go tests
+        run: go test ./internal/...
+
+      - name: Build
+        run: |
+          go install github.com/wailsapp/wails/v2/cmd/wails@v2.10.1
+          scripts/bundle-android.sh
+          extra=()
+          case "$RUNNER_OS" in
+            Linux) extra=(-tags webkit2_41) ;;
+            Windows) extra=(-nsis) ;;
+          esac
+          wails build -clean -trimpath -platform "${{ matrix.platform }}" "${extra[@]}"
+          ls -la build/bin
+
+      - name: Package
+        env:
+          ARCH: ${{ matrix.arch }}
+          OS: ${{ matrix.os }}
+        run: |
+          v=${GITHUB_REF_NAME//\//-}
+          mkdir out
+          case "$RUNNER_OS" in
+            Linux)
+              d="eptracer-desktop-$v-$OS"
+              mkdir "$d"
+              cp build/bin/eptracer-desktop "$d/"
+              cp "../dist/eptracer-$ARCH" "$d/eptracer"
+              cp build/linux/io.github.eptracer.policy "$d/"
+              chmod +x "$d/eptracer-desktop" "$d/eptracer"
+              tar czf "out/$d.tar.gz" "$d"
+              ;;
+            macOS)
+              app=build/bin/eptracer-desktop.app
+              codesign --force --deep --sign - "$app"   # ad-hoc: no identity
+              hdiutil create -volname ePtracer -srcfolder "$app" -ov -format UDZO \
+                "out/eptracer-desktop-$v-macos-universal.dmg"
+              ;;
+            Windows)
+              cp build/bin/eptracer-desktop-amd64-installer.exe \
+                "out/eptracer-desktop-$v-windows-amd64-setup.exe"
+              cp build/bin/eptracer-desktop.exe "out/eptracer-desktop-$v-windows-amd64.exe"
+              ;;
+          esac
+          ls -la out
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: desktop-${{ matrix.os }}
+          path: desktop/out/*
           if-no-files-found: error
 
   kernel:
@@ -263,7 +381,7 @@ jobs:
 
   release:
     name: release
-    needs: [kernel, distro, android]
+    needs: [kernel, distro, android, desktop]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     permissions:
@@ -277,13 +395,18 @@ jobs:
           path: dl
           merge-multiple: true
 
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: desktop-*
+          path: release
+          merge-multiple: true
+
       - name: Package
         run: |
-          mkdir release
           for arch in x86_64 aarch64; do
             cp "dl/eptracer-$arch" "release/eptracer-${GITHUB_REF_NAME}-linux-$arch"
           done
-          chmod +x release/*
+          chmod +x release/eptracer-*-linux-*
           (cd release && sha256sum eptracer-* > SHA256SUMS)
           cat release/SHA256SUMS
 

@@ -117,6 +117,19 @@ cd desktop && wails build                              # on the target OS
 macOS builds need a Mac (Wails uses cgo there); the Windows one can also be
 cross-compiled from Linux (`wails build -platform windows/amd64`).
 
+CI (`desktop` job in `.github/workflows/ci.yml`) builds the packages on each
+OS and a `v*` tag attaches them to the release:
+
+| package | content |
+| --- | --- |
+| `eptracer-desktop-<v>-linux-{x86_64,aarch64}.tar.gz` | the app, the local tracer (`eptracer`, found next to the app) and the polkit policy |
+| `eptracer-desktop-<v>-macos-universal.dmg` | the app (Apple silicon and Intel) |
+| `eptracer-desktop-<v>-windows-amd64-setup.exe` | an installer (WebView2 is fetched if missing), and the bare `.exe` |
+
+They are not signed yet. On macOS, the first opening is refused: right-click
+the app → Open, or `xattr -dr com.apple.quarantine /Applications/eptracer-desktop.app`.
+On Windows, SmartScreen asks to confirm (More info → Run anyway).
+
 To work on the UI alone in a browser, with a fake backend that streams sample
 events:
 
