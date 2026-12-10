@@ -36,7 +36,7 @@ export function installMock() {
     const req = ev('http.message', {
       id, conn: hid, kind: 'request', proto: 'http/1.1', source: 'tls', pid, tid: pid, comm, peer, method,
       url: 'https://' + host + path,
-      headers: [['Host', host], ['User-Agent', 'okhttp/4.12.0'], ['Accept', 'application/json'], ...(reqBody ? [['Content-Type', 'application/json'], ['Content-Length', String(reqBody.length)]] : []), ['Authorization', 'Bearer eyJhbGciOiJIUzI1NiJ9.demo']],
+      headers: [['Host', host], ['User-Agent', 'okhttp/4.12.0'], ['Accept', 'application/json'], ...(reqBody ? [['Content-Type', 'application/json'], ['Content-Length', String(reqBody.length)]] : []), ['Authorization', 'Bearer demo-token']],
       body: reqBody ? enc(reqBody) : undefined, body_len: reqBody.length, complete: true,
     })
     // the stack of the code that sent it (--stack-on http)
