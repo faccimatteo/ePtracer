@@ -9,6 +9,8 @@ import (
 	"os/exec"
 	"strings"
 	"time"
+
+	"github.com/faccimatteo/ePtracer/desktop/internal/osproc"
 )
 
 // CheckItem is one line of `eptracer --check`.
@@ -46,6 +48,11 @@ type Preflight struct {
 // asks for a password, and works out how sessions will be elevated.
 func RunPreflight(ctx context.Context) Preflight {
 	var pf Preflight
+	if !osproc.LocalTracing() {
+		pf.BinaryErr = ErrNoLocal.Error()
+		pf.Elevation = Elevation{Mode: "none"}
+		return pf
+	}
 	pf.Elevation = detectElevation()
 
 	bin, err := Locate()

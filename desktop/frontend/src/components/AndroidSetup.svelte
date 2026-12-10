@@ -280,9 +280,13 @@
         <small>Your HTTP proxy shows, holds and edits the app's requests. TLS is spliced: pinning holds, no CA to install</small>
         {#if intercept}
           <span class="field">
-            <label for="proxy">Proxy, as the device reaches it</label>
-            <input id="proxy" type="text" class="mono" class:bad={!proxyOk} bind:value={proxy} placeholder="192.168.1.10:8080" />
-            <small>{local(proxy) ? 'On this computer: the port is mapped to the device (adb reverse).' : "On the network, e.g. this computer's Wi-Fi address."}</small>
+            <label for="proxy">Proxy address</label>
+            <input id="proxy" type="text" class="mono" class:bad={!proxyOk} bind:value={proxy} placeholder="127.0.0.1:8080" />
+            {#if local(proxy)}
+              <small>The proxy on this computer, reached over USB/adb: no shared Wi-Fi and no firewall rule needed. Leave its listener on 127.0.0.1.</small>
+            {:else}
+              <small>A proxy on another machine, as the device reaches it over the network. For a proxy on this computer, 127.0.0.1:PORT is simpler.</small>
+            {/if}
             <button class="link adv" onclick={(e) => { e.preventDefault(); advanced = !advanced }}>{advanced ? '▾' : '▸'} Servers only a proxy can reach</button>
             {#if advanced}
               <label for="sproxy">Server proxy (optional)</label>

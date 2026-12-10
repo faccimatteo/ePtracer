@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/faccimatteo/ePtracer/desktop/internal/osproc"
 	"io"
 	"os/exec"
 	"path/filepath"
@@ -13,7 +14,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 )
 
@@ -198,6 +198,9 @@ const (
 // Start runs ePtracer with the options, through pkexec unless the app is
 // root already.
 func Start(opts Options, sink Sink) (*Session, error) {
+	if !osproc.LocalTracing() {
+		return nil, ErrNoLocal
+	}
 	bin, err := Locate()
 	if err != nil {
 		return nil, err
@@ -247,9 +250,7 @@ func start(full []string, sink Sink, hooks Hooks) (*Session, error) {
 	}
 	stderr := &tailBuffer{max: stderrKeep}
 	s.cmd.Stderr = stderr
-	// own process group: a Ctrl-C in the terminal running the app must not
-	// reach the tracer before the app had a chance to stop it cleanly
-	s.cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	osproc.Detach(s.cmd)
 	if err := s.cmd.Start(); err != nil {
 		return nil, err
 	}
@@ -289,7 +290,7 @@ func (s *Session) Stop() {
 			case <-time.After(15 * time.Second):
 				// root app: we may signal it. Under pkexec this fails
 				// (EPERM) and the session is reported as stuck by the UI.
-				_ = s.cmd.Process.Signal(syscall.SIGINT)
+				_ = osproc.Interrupt(s.cmd.Process)
 			}
 		}()
 	})

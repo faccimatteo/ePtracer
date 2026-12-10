@@ -93,6 +93,8 @@ export function installMock() {
   window.go = {
     main: {
       App: {
+        // ?mock&nolocal: the app as on macOS or Windows
+        LocalTracing: async () => !new URLSearchParams(location.search).has('nolocal'),
         Preflight: async () => pf,
         Processes: async () => procs,
         PickProgram: async () => '/usr/bin/curl',

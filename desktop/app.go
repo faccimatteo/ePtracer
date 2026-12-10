@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/faccimatteo/ePtracer/desktop/internal/android"
+	"github.com/faccimatteo/ePtracer/desktop/internal/osproc"
 	"github.com/faccimatteo/ePtracer/desktop/internal/recording"
 	"github.com/faccimatteo/ePtracer/desktop/internal/tracer"
 	"github.com/wailsapp/wails/v2/pkg/runtime"
@@ -63,6 +64,10 @@ func (a *App) newSink() *sink {
 	a.rec = rec
 	return &sink{app: a, rec: rec}
 }
+
+// LocalTracing reports whether processes of this computer can be traced
+// (Linux only); elsewhere the app offers Android devices only.
+func (a *App) LocalTracing() bool { return osproc.LocalTracing() }
 
 // Preflight checks the machine without asking for a password.
 func (a *App) Preflight() tracer.Preflight {

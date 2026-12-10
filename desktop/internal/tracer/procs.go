@@ -7,6 +7,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/faccimatteo/ePtracer/desktop/internal/osproc"
 )
 
 // Process is one row of the process picker.
@@ -25,6 +27,9 @@ type Process struct {
 // ListProcesses reads /proc. Kernel threads (no command line) are left out,
 // and so is the app's own process tree, which is never what one wants to trace.
 func ListProcesses() ([]Process, error) {
+	if !osproc.LocalTracing() {
+		return nil, ErrNoLocal
+	}
 	ents, err := os.ReadDir("/proc")
 	if err != nil {
 		return nil, err

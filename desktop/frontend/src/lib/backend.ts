@@ -16,6 +16,7 @@ import type {
 } from './types'
 
 interface GoApp {
+  LocalTracing(): Promise<boolean>
   Preflight(): Promise<Preflight>
   Processes(): Promise<Process[] | null>
   PickProgram(): Promise<string>
@@ -48,6 +49,7 @@ function app(): GoApp {
 }
 
 export const backend = {
+  localTracing: () => app().LocalTracing(),
   preflight: () => app().Preflight(),
   processes: async () => (await app().Processes()) ?? [],
   pickProgram: () => app().PickProgram(),

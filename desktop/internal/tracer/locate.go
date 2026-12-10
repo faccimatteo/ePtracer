@@ -15,6 +15,11 @@ import (
 // ErrNoBinary is returned when no ePtracer binary could be found.
 var ErrNoBinary = errors.New("ePtracer binary not found")
 
+// ErrNoLocal is returned on an OS whose processes cannot be traced: ePtracer
+// is eBPF, a Linux kernel feature. Android devices work from any OS.
+var ErrNoLocal = errors.New("processes of this computer can be traced on Linux only: " +
+	"trace an Android device instead")
+
 // Locate returns the absolute path of the ePtracer binary to run. pkexec needs
 // an absolute path, and the polkit policy names one, so the order is:
 //

@@ -13,16 +13,20 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/faccimatteo/ePtracer/desktop/internal/osproc"
 )
 
 // ErrNoAdb is returned when the adb tool cannot be found.
 var ErrNoAdb = errors.New("adb not found: install Android platform-tools")
 
-// Adb returns the adb executable: $ADB, $PATH, then the SDK locations.
+// Adb returns the adb executable: $ADB, $PATH, then where the Android SDK
+// and package managers put it on this OS.
 func Adb() (string, error) {
 	if p := os.Getenv("ADB"); p != "" {
 		return p, nil
@@ -30,21 +34,59 @@ func Adb() (string, error) {
 	if p, err := exec.LookPath("adb"); err == nil {
 		return p, nil
 	}
-	for _, env := range []string{"ANDROID_HOME", "ANDROID_SDK_ROOT"} {
-		if d := os.Getenv(env); d != "" {
-			p := filepath.Join(d, "platform-tools", "adb")
-			if _, err := os.Stat(p); err == nil {
-				return p, nil
-			}
-		}
-	}
-	if home, err := os.UserHomeDir(); err == nil {
-		p := filepath.Join(home, "Android", "Sdk", "platform-tools", "adb")
-		if _, err := os.Stat(p); err == nil {
+	home, _ := os.UserHomeDir()
+	for _, p := range adbCandidates(runtime.GOOS, os.Getenv, home) {
+		if st, err := os.Stat(p); err == nil && st.Mode().IsRegular() {
 			return p, nil
 		}
 	}
 	return "", ErrNoAdb
+}
+
+// adbCandidates lists where adb is usually installed, in order. An app
+// started from the macOS Finder or the Windows Start menu does not get the
+// PATH of a terminal, so the usual places are looked at directly.
+func adbCandidates(goos string, getenv func(string) string, home string) []string {
+	exe := "adb"
+	if goos == "windows" {
+		exe = "adb.exe"
+	}
+	var sdks []string
+	for _, env := range []string{"ANDROID_HOME", "ANDROID_SDK_ROOT"} {
+		if d := getenv(env); d != "" {
+			sdks = append(sdks, d)
+		}
+	}
+	var extra []string
+	switch goos {
+	case "windows":
+		if d := getenv("LOCALAPPDATA"); d != "" {
+			sdks = append(sdks, filepath.Join(d, "Android", "Sdk"))
+			// winget's Google.PlatformTools
+			extra = append(extra, filepath.Join(d, "Microsoft", "WinGet", "Links", exe))
+		}
+		if d := getenv("ProgramData"); d != "" {
+			extra = append(extra, filepath.Join(d, "chocolatey", "bin", exe))
+		}
+		if home != "" {
+			extra = append(extra, filepath.Join(home, "scoop", "shims", exe))
+		}
+	case "darwin":
+		if home != "" {
+			sdks = append(sdks, filepath.Join(home, "Library", "Android", "sdk"))
+		}
+		// Homebrew's android-platform-tools, Apple silicon then Intel
+		extra = append(extra, "/opt/homebrew/bin/adb", "/usr/local/bin/adb")
+	default:
+		if home != "" {
+			sdks = append(sdks, filepath.Join(home, "Android", "Sdk"))
+		}
+	}
+	var out []string
+	for _, d := range sdks {
+		out = append(out, filepath.Join(d, "platform-tools", exe))
+	}
+	return append(out, extra...)
 }
 
 // run runs adb with the arguments (prefixed by -s serial when given).
@@ -60,6 +102,7 @@ func run(ctx context.Context, serial string, args ...string) ([]byte, error) {
 	defer cancel()
 	var stderr bytes.Buffer
 	cmd := exec.CommandContext(ctx, adb, args...)
+	osproc.Hide(cmd)
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()
 	if err != nil {

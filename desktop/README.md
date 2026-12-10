@@ -6,10 +6,15 @@ calls and the sampled stack traces live.
 
 Two targets:
 
-- **This computer** (Linux): a running process or a program to start.
+- **This computer** (Linux only): a running process or a program to start.
 - **Android device** (rooted, over adb): an app by package. Its HTTP(S)
   traffic can go through your HTTP proxy with TLS spliced, so
   certificate pinning keeps working and no CA has to be installed.
+
+The app runs on Linux, macOS and Windows. ePtracer is eBPF, which only the
+Linux kernel has: on macOS and Windows the app traces Android devices only, and
+"This computer" is not offered. The device side is the same everywhere: one
+static binary run with `su`, nothing installed in the app.
 
 ## How it works
 
@@ -36,7 +41,9 @@ Two targets:
 
 - **Device**: `adb devices`, then root (`su -c id`), the ABI and ePtracer's
   preflight run on the device. The static build for the ABI
-  (`dist/eptracer-aarch64` or `-x86_64`) is pushed to
+  (`eptracer-aarch64` or `-x86_64`: from `$EPTRACER_DIST`, next to the app,
+  the repository's `dist/`, then the copy embedded in a release build) is
+  pushed to
   `/data/local/tmp/eptracer-desktop` when missing or different (sha256).
 - **Session**: `adb shell su -c '… -a PACKAGE … --json'`. Stopping closes stdin,
   which reaches the tracer through adb; a `kill -INT` follows 3 s later as a
@@ -66,7 +73,9 @@ The stream format is described in
 | path | what |
 | --- | --- |
 | `internal/tracer/` | locating the binary, preflight, process list, sessions. No GUI dependency: `go test ./internal/...` runs anywhere |
-| `internal/android/` | adb: devices, apps, installing the binary, sessions and port mappings |
+| `internal/android/` | adb: devices, apps, installing the binary, sessions and port mappings. `bundled/` holds the Android builds embedded in a release |
+| `internal/osproc/` | what differs per OS: process groups, no console window on Windows, local tracing on Linux only |
+| `scripts/bundle-android.sh` | copies `dist/eptracer-{aarch64,x86_64}` into `internal/android/bundled/` |
 | `app.go`, `main.go` | the Wails glue: methods the UI calls, events it receives |
 | `frontend/` | Svelte 5 + TypeScript + Vite |
 | `build/linux/io.github.eptracer.policy` | polkit action for packages, installed in `/usr/share/polkit-1/actions/` |
@@ -94,6 +103,20 @@ npm --prefix frontend run check  # frontend types
 npm --prefix frontend test       # frontend analysis (Vitest)
 ```
 
+A release build embeds the Android binaries, so the app needs nothing else
+than adb (found on `$PATH`, `$ANDROID_HOME`, the Android Studio SDK of each OS,
+Homebrew, winget, Chocolatey or Scoop):
+
+```sh
+scripts/build-static.sh                                # dist/eptracer-x86_64
+DOCKER_PLATFORM=linux/arm64 scripts/build-static.sh    # dist/eptracer-aarch64
+desktop/scripts/bundle-android.sh
+cd desktop && wails build                              # on the target OS
+```
+
+macOS builds need a Mac (Wails uses cgo there); the Windows one can also be
+cross-compiled from Linux (`wails build -platform windows/amd64`).
+
 To work on the UI alone in a browser, with a fake backend that streams sample
 events:
 
@@ -101,6 +124,7 @@ events:
 npm --prefix frontend run dev    # then open http://localhost:5173/?mock
 ```
 
+`?mock&nolocal` shows the app as on macOS and Windows (Android only).
 `?mock&rec=/real.ndjson` makes "Open recording" load a real recording placed in
 `frontend/` (`*.ndjson` there is git-ignored): the views on real stacks and
 system calls, without a device.

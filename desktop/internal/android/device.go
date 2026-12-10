@@ -121,7 +121,9 @@ func archOf(abi string) (string, error) {
 }
 
 // LocalBinary finds the static ePtracer build for an ABI: $EPTRACER_DIST,
-// next to the app, /usr/lib/eptracer, then the repository's dist/.
+// next to the app, /usr/lib/eptracer, the repository's dist/, then the copy
+// embedded in the app (a release build). Files on disk come first, so a
+// fresh build in dist/ wins over an older embedded one while developing.
 func LocalBinary(abi string) (string, error) {
 	arch, err := archOf(abi)
 	if err != nil {
@@ -147,6 +149,11 @@ func LocalBinary(abi string) (string, error) {
 		if st, err := os.Stat(p); err == nil && st.Mode().IsRegular() {
 			return filepath.Abs(p)
 		}
+	}
+	if p, err := bundledBinary(name); err == nil {
+		return p, nil
+	} else if !errors.Is(err, errNotBundled) {
+		return "", fmt.Errorf("the %s embedded in the app: %w", name, err)
 	}
 	return "", fmt.Errorf("%s not found: build it with scripts/build-static.sh (DOCKER_PLATFORM=linux/arm64 for a phone)", name)
 }
