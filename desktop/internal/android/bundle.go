@@ -21,26 +21,33 @@ var bundled embed.FS
 var errNotBundled = errors.New("not bundled")
 
 // bundledBinary writes the embedded build named name to the user's cache
-// directory, once per content, and returns its path for adb push.
+// directory, once per content, and returns its path for adb push. The file
+// runs as root on the device: it is checked against the embedded copy each
+// time, and never kept in a directory other users can write to.
 func bundledBinary(name string) (string, error) {
 	b, err := fs.ReadFile(bundled, "bundled/"+name)
 	if err != nil {
 		return "", errNotBundled
 	}
 	sum := sha256.Sum256(b)
-	cache, err := os.UserCacheDir()
-	if err != nil {
-		cache = os.TempDir()
+	var dir string
+	if cache, err := os.UserCacheDir(); err == nil {
+		dir = filepath.Join(cache, "eptracer", hex.EncodeToString(sum[:8]))
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return "", err
+		}
+	} else {
+		// no per-user cache: a private directory of its own, not a
+		// predictable path under the shared temporary directory
+		if dir, err = os.MkdirTemp("", "eptracer-"); err != nil {
+			return "", err
+		}
 	}
-	dir := filepath.Join(cache, "eptracer", hex.EncodeToString(sum[:8]))
 	p := filepath.Join(dir, name)
-	if st, err := os.Stat(p); err == nil && st.Size() == int64(len(b)) {
+	if st, err := os.Lstat(p); err == nil && st.Mode().IsRegular() && st.Size() == int64(len(b)) {
 		if s, err := fileSHA256(p); err == nil && s == hex.EncodeToString(sum[:]) {
 			return p, nil
 		}
-	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return "", err
 	}
 	// written aside and renamed: two app windows must not push half a file
 	tmp, err := os.CreateTemp(dir, name+".*")

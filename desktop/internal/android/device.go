@@ -121,9 +121,10 @@ func archOf(abi string) (string, error) {
 }
 
 // LocalBinary finds the static ePtracer build for an ABI: $EPTRACER_DIST,
-// next to the app, /usr/lib/eptracer, the repository's dist/, then the copy
-// embedded in the app (a release build). Files on disk come first, so a
-// fresh build in dist/ wins over an older embedded one while developing.
+// next to the app, /usr/lib/eptracer, the copy embedded in the app (a
+// release build), then the repository's dist/ (a development build, which
+// embeds none). The binary runs as root on the device, so a dist/ found
+// from the current directory never wins over the embedded copy.
 func LocalBinary(abi string) (string, error) {
 	arch, err := archOf(abi)
 	if err != nil {
@@ -138,24 +139,35 @@ func LocalBinary(abi string) (string, error) {
 		dirs = append(dirs, filepath.Dir(exe))
 	}
 	dirs = append(dirs, "/usr/lib/eptracer", "/usr/local/lib/eptracer")
-	// the repository's dist/, from desktop/ or anywhere below it
-	if wd, err := os.Getwd(); err == nil {
-		for d, i := wd, 0; i < 5; d, i = filepath.Dir(d), i+1 {
-			dirs = append(dirs, filepath.Join(d, "dist"))
-		}
-	}
-	for _, d := range dirs {
-		p := filepath.Join(d, name)
-		if st, err := os.Stat(p); err == nil && st.Mode().IsRegular() {
-			return filepath.Abs(p)
-		}
+	if p, ok := firstFile(dirs, name); ok {
+		return filepath.Abs(p)
 	}
 	if p, err := bundledBinary(name); err == nil {
 		return p, nil
 	} else if !errors.Is(err, errNotBundled) {
 		return "", fmt.Errorf("the %s embedded in the app: %w", name, err)
 	}
+	// the repository's dist/, from desktop/ or anywhere below it
+	dirs = nil
+	if wd, err := os.Getwd(); err == nil {
+		for d, i := wd, 0; i < 5; d, i = filepath.Dir(d), i+1 {
+			dirs = append(dirs, filepath.Join(d, "dist"))
+		}
+	}
+	if p, ok := firstFile(dirs, name); ok {
+		return filepath.Abs(p)
+	}
 	return "", fmt.Errorf("%s not found: build it with scripts/build-static.sh (DOCKER_PLATFORM=linux/arm64 for a phone)", name)
+}
+
+func firstFile(dirs []string, name string) (string, bool) {
+	for _, d := range dirs {
+		p := filepath.Join(d, name)
+		if st, err := os.Stat(p); err == nil && st.Mode().IsRegular() {
+			return p, true
+		}
+	}
+	return "", false
 }
 
 // ensureBinary pushes local to RemoteBinary unless an identical copy is

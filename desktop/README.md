@@ -42,7 +42,8 @@ static binary run with `su`, nothing installed in the app.
 - **Device**: `adb devices`, then root (`su -c id`), the ABI and ePtracer's
   preflight run on the device. The static build for the ABI
   (`eptracer-aarch64` or `-x86_64`: from `$EPTRACER_DIST`, next to the app,
-  the repository's `dist/`, then the copy embedded in a release build) is
+  the copy embedded in a release build, then the repository's `dist/` for a
+  development build) is
   pushed to
   `/data/local/tmp/eptracer-desktop` when missing or different (sha256).
 - **Session**: `adb shell su -c '… -a PACKAGE … --json'`. Stopping closes stdin,

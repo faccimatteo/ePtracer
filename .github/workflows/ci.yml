@@ -116,13 +116,13 @@ jobs:
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
         with:
           go-version-file: desktop/go.mod
-          cache-dependency-path: desktop/go.sum
+          # no cache: these packages are released, as the build job's
+          cache: false
 
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 22
-          cache: npm
-          cache-dependency-path: desktop/frontend/package-lock.json
+          package-manager-cache: false
 
       - name: System libraries (Linux)
         if: runner.os == 'Linux'
@@ -134,16 +134,20 @@ jobs:
         if: runner.os == 'Windows'
         run: |
           if ! command -v makensis >/dev/null; then
-            choco install nsis -y --no-progress
+            choco install nsis --version=3.13.0 -y --no-progress
             echo 'C:\Program Files (x86)\NSIS' >> "$GITHUB_PATH"
           fi
 
-      - name: Frontend checks
+      # npm ci installs exactly the lockfile, checked against its hashes;
+      # wails build -s below then skips its own `npm install`, which could
+      # resolve other versions
+      - name: Frontend
         working-directory: desktop/frontend
         run: |
           npm ci
           npm run check
           npm test
+          npm run build
 
       - name: Go tests
         run: go test ./internal/...
@@ -157,7 +161,7 @@ jobs:
             Linux) extra=(-tags webkit2_41) ;;
             Windows) extra=(-nsis) ;;
           esac
-          wails build -clean -trimpath -platform "${{ matrix.platform }}" "${extra[@]}"
+          wails build -s -clean -trimpath -platform "${{ matrix.platform }}" "${extra[@]}"
           ls -la build/bin
 
       - name: Package
@@ -406,7 +410,7 @@ jobs:
           for arch in x86_64 aarch64; do
             cp "dl/eptracer-$arch" "release/eptracer-${GITHUB_REF_NAME}-linux-$arch"
           done
-          chmod +x release/eptracer-*-linux-*
+          chmod +x "release/eptracer-${GITHUB_REF_NAME}"-linux-*
           (cd release && sha256sum eptracer-* > SHA256SUMS)
           cat release/SHA256SUMS
 
