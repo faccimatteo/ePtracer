@@ -232,6 +232,13 @@ static void stack_trigger_json(struct json_ev *e, const struct stack_trace_t *t)
 		json_int(e, "to", (int)(__u32)t->trigger_arg2);
 		json_obj_end(e);
 		break;
+	case STACK_HTTP:
+		json_obj_begin(e, "trigger");
+		json_str(e, "kind", "http");
+		json_str(e, "proto", t->trigger_arg == HTTP_PROTO_HTTP1_REQ ? "http/1.1" : "h2");
+		json_uint(e, "conn", t->trigger_arg2);
+		json_obj_end(e);
+		break;
 	case STACK_PROBE:
 		json_obj_begin(e, "trigger");
 		json_str(e, "kind", "probe");
@@ -265,6 +272,11 @@ static void stack_trigger_text(const struct stack_trace_t *t)
 	case STACK_PROBE:
 		name = stack_probe_name(t, buf, sizeof(buf));
 		printf("Trigger -> probe %s\n", name ? name : "(--stack-at)");
+		break;
+	case STACK_HTTP:
+		printf("Trigger -> HTTP request (%s, connection 0x%llx)\n",
+		       t->trigger_arg == HTTP_PROTO_HTTP1_REQ ? "HTTP/1" : "HTTP/2",
+		       (unsigned long long)t->trigger_arg2);
 		break;
 	}
 }

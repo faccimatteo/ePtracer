@@ -13,11 +13,14 @@ enum stack_trigger {
 	STACK_SYSCALL,   /* trigger_arg: the system call number */
 	STACK_SIGNAL,    /* trigger_arg: signal, trigger_arg2: code << 32 | receiving pid */
 	STACK_PROBE,     /* a --stack-at uprobe: the probe is told by the first frame */
+	STACK_HTTP,      /* a write starting an HTTP request: trigger_arg: enum
+	                  * http_protocol, trigger_arg2: the connection (stream_id) */
 };
 
 /* stack_cfg_map flags */
 #define STACK_ON_SYSCALLS (1u << 0)
 #define STACK_ON_SIGNALS  (1u << 1)
+#define STACK_ON_HTTP     (1u << 2)
 /* --stack-on: system call numbers above this are not looked up */
 #define STACK_ON_MAX_NR 512
 

@@ -1009,6 +1009,16 @@ struct {
     __type(value, struct conn_info_t);
 } thread_conn_map SEC(".maps");
 
+/* pid_tgid -> timestamp of the stack taken on the write being captured
+ * (--stack-on http), set around submit_http_chunk() and copied into each of
+ * its events: the key that joins a request to the code that sent it */
+struct {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __uint(max_entries, 10240);
+    __type(key, __u64);
+    __type(value, __u64);
+} http_stack_ts_map SEC(".maps");
+
 static __always_inline struct http_config_t *get_http_config()
 {
     __u32 key = 0;
@@ -1052,6 +1062,86 @@ static __always_inline __u8 classify_payload(const void *buf, __u64 len)
     return HTTP_PROTO_UNKNOWN;
 }
 
+#define H2_FRAME_HEADERS        1
+#define H2_FRAME_PRIORITY       2
+#define H2_FRAME_SETTINGS       4
+#define H2_FRAME_PING           6
+#define H2_FRAME_WINDOW_UPDATE  8
+
+/* An HTTP/2 frame header at buf that opens a request: HEADERS on a client
+ * stream (odd id). *next is set to where the following frame starts when this
+ * one is a small connection frame (SETTINGS, WINDOW_UPDATE...) that a client
+ * often sends in the same write before the HEADERS, else to 0. */
+static __always_inline int h2_frame_opens_request(const void *buf, __u64 len, __u64 *next)
+{
+    __u8 h[9] = {};
+    __u32 flen = 0;
+    __u8 type = 0;
+
+    *next = 0;
+    if (len < sizeof(h) || bpf_probe_read_user(h, sizeof(h), buf) < 0)
+        return 0;
+    flen = (__u32)h[0] << 16 | (__u32)h[1] << 8 | h[2];
+    type = h[3];
+    if (type == H2_FRAME_HEADERS)
+        return (h[8] & 1) && !(h[5] & 0x80);
+    if ((type == H2_FRAME_SETTINGS || type == H2_FRAME_WINDOW_UPDATE ||
+         type == H2_FRAME_PRIORITY || type == H2_FRAME_PING) && flen <= 64)
+        *next = sizeof(h) + flen;
+    return 0;
+}
+
+/* A write that starts an HTTP request: an HTTP/1 request line, the HTTP/2
+ * preface, or a HEADERS frame within the first two frames */
+static __always_inline int http_write_opens_request(const void *buf, __u64 len, __u8 protocol)
+{
+    __u64 next = 0, next2 = 0;
+
+    if (protocol == HTTP_PROTO_HTTP1_REQ || protocol == HTTP_PROTO_HTTP2_PREFACE)
+        return 1;
+    if (protocol != HTTP_PROTO_UNKNOWN)
+        return 0;
+    if (h2_frame_opens_request(buf, len, &next))
+        return 1;
+    if (!next || next >= len)
+        return 0;
+    return h2_frame_opens_request((const char *)buf + next, len - next, &next2);
+}
+
+/*
+ * http_request_stack
+ *
+ * Description:
+ * --stack-on http: takes the stack of the code that is sending a request, at
+ * the write that starts it, and leaves its timestamp for the events of the
+ * payload (http_emit_piece), so that userspace can tell which code sent which
+ * request. The caller removes it with http_request_stack_done() once the
+ * payload is submitted.
+ *
+ * Return:
+ * 1 when a stack was taken.
+ */
+static __always_inline int http_request_stack(void *ctx, __u32 pid, const void *buf,
+                                              __u64 len, __u8 protocol, __u64 stream_id)
+{
+    __u64 pid_tgid = 0, ts = 0;
+
+    if (!(stack_cfg() & STACK_ON_HTTP) || !http_write_opens_request(buf, len, protocol))
+        return 0;
+    ts = bpf_ktime_get_boot_ns();
+    emit_stack(ctx, pid, ts, STACK_HTTP, protocol, stream_id);
+    pid_tgid = bpf_get_current_pid_tgid();
+    bpf_map_update_elem(&http_stack_ts_map, &pid_tgid, &ts, BPF_ANY);
+    return 1;
+}
+
+static __always_inline void http_request_stack_done(void)
+{
+    __u64 pid_tgid = bpf_get_current_pid_tgid();
+
+    bpf_map_delete_elem(&http_stack_ts_map, &pid_tgid);
+}
+
 /* A payload longer than one event is sent in pieces of HTTP_CHUNK bytes, up
  * to HTTP_MAX_CHUNKS of them; past that the last piece is marked truncated.
  * One byte under MAX_HTTP_DATA_SIZE: the read size is masked with
@@ -1083,6 +1173,7 @@ __noinline int http_emit_piece(__u64 buf, __u64 len, __u64 off, __u64 stream_id,
     struct conn_info_t *conn = NULL;
     struct http_event_t *ev = NULL;
     __u64 pid_tgid = bpf_get_current_pid_tgid();
+    __u64 *stack_ts = NULL;
     __u64 rest = 0;
     __u32 capture = 0;
 
@@ -1101,6 +1192,8 @@ __noinline int http_emit_piece(__u64 buf, __u64 len, __u64 off, __u64 stream_id,
 
     ev->timestamp_ns = bpf_ktime_get_ns();
     ev->stream_id = stream_id;
+    stack_ts = bpf_map_lookup_elem(&http_stack_ts_map, &pid_tgid);
+    ev->stack_ts = stack_ts ? *stack_ts : 0;
     ev->pid = (__u32)(who >> 32);
     ev->tid = (__u32)pid_tgid;
     ev->data_len = capture;
@@ -1175,8 +1268,9 @@ int probe_ssl_write_enter(struct pt_regs *ctx)
 
 /* Common tail of the SSL_write uretprobes: `written` is how many plaintext
  * bytes the library accepted. */
-static __always_inline int ssl_write_return(__u64 written)
+static __always_inline int ssl_write_return(struct pt_regs *ctx, __u64 written)
 {
+    int stacked = 0;
     struct ssl_args_t *args = NULL;
     struct http_config_t *cfg = NULL;
     __u64 pid_tgid = bpf_get_current_pid_tgid();
@@ -1199,8 +1293,12 @@ static __always_inline int ssl_write_return(__u64 written)
     if (cfg->http_only && protocol == HTTP_PROTO_UNKNOWN)
         goto out;
 
+    /* at the return of SSL_write: the stack starts at its caller */
+    stacked = http_request_stack(ctx, pid, (void *)args->buf, written, protocol, args->ssl_ctx);
     submit_http_chunk((void *)args->buf, written, pid, HTTP_SRC_TLS,
                       HTTP_EGRESS, protocol, args->ssl_ctx);
+    if (stacked)
+        http_request_stack_done();
 out:
     bpf_map_delete_elem(&ssl_write_args_map, &pid_tgid);
     return 0;
@@ -1211,7 +1309,7 @@ int probe_ssl_write_exit(struct pt_regs *ctx)
 {
     int ret = (int)PT_REGS_RC(ctx);
 
-    return ssl_write_return(ret > 0 ? (__u64)ret : 0);
+    return ssl_write_return(ctx, ret > 0 ? (__u64)ret : 0);
 }
 
 /* SSL_write_ex() returns 1 on success and reports the length out of band */
@@ -1223,13 +1321,13 @@ int probe_ssl_write_ex_exit(struct pt_regs *ctx)
     __u64 written = 0;
 
     if ((int)PT_REGS_RC(ctx) != 1)
-        return ssl_write_return(0);
+        return ssl_write_return(ctx, 0);
 
     args = bpf_map_lookup_elem(&ssl_write_args_map, &pid_tgid);
     if (args && args->ex_written)
         bpf_probe_read_user(&written, sizeof(written), (void *)args->ex_written);
 
-    return ssl_write_return(written);
+    return ssl_write_return(ctx, written);
 }
 
 /* int SSL_read(SSL *ssl, void *buf, int num)
@@ -1386,6 +1484,7 @@ int probe_go_tls_write(struct pt_regs *ctx)
     __u64 buf = 0, len = 0, conn = 0;
     __u32 pid = 0;
     __u8 protocol = 0;
+    int stacked = 0;
 
     pid = is_target_program();
     if (!pid)
@@ -1405,8 +1504,11 @@ int probe_go_tls_write(struct pt_regs *ctx)
     if (cfg->http_only && protocol == HTTP_PROTO_UNKNOWN)
         return 0;
 
+    stacked = http_request_stack(ctx, pid, (void *)buf, len, protocol, conn);
     submit_http_chunk((void *)buf, len, pid, HTTP_SRC_TLS, HTTP_EGRESS,
                       protocol, conn);
+    if (stacked)
+        http_request_stack_done();
     return 0;
 }
 
@@ -1558,9 +1660,10 @@ static __always_inline struct conn_info_t *track_socket_fd(__u32 pid, __u32 fd)
  * is captured as a continuation. Sockets that never showed an HTTP start line
  * are left alone: that is what keeps the TLS ciphertext, written on the very
  * same descriptors the SSL uprobes already covered, out of the output. */
-static __always_inline void handle_socket_payload(__u32 pid, __u32 fd, const void *buf,
-                                                  __u64 len, __u8 direction)
+static __always_inline void handle_socket_payload(void *ctx, __u32 pid, __u32 fd,
+                                                  const void *buf, __u64 len, __u8 direction)
 {
+    int stacked = 0;
     struct http_config_t *cfg = get_http_config();
     struct conn_info_t *conn = track_socket_fd(pid, fd);
     __u8 protocol = 0;
@@ -1580,8 +1683,12 @@ static __always_inline void handle_socket_payload(__u32 pid, __u32 fd, const voi
 
     /* The descriptor identifies the connection the same way the SSL context
      * does for TLS, which is all userspace needs to reassemble messages */
+    if (direction == HTTP_EGRESS && protocol == HTTP_PROTO_HTTP1_REQ)
+        stacked = http_request_stack(ctx, pid, buf, len, protocol, ((__u64)pid << 32) | fd);
     submit_http_chunk(buf, len, pid, HTTP_SRC_PLAIN, direction, protocol,
                       ((__u64)pid << 32) | fd);
+    if (stacked)
+        http_request_stack_done();
 }
 
 SEC("tracepoint/syscalls/sys_enter_write")
@@ -1592,7 +1699,7 @@ int trace_sock_write_enter(struct trace_event_raw_sys_enter *ctx)
     if (!pid)
         return 0;
 
-    handle_socket_payload(pid, (__u32)ctx->args[0], (void *)ctx->args[1],
+    handle_socket_payload(ctx, pid, (__u32)ctx->args[0], (void *)ctx->args[1],
                           (__u64)ctx->args[2], HTTP_EGRESS);
     return 0;
 }
@@ -1605,7 +1712,7 @@ int trace_sock_sendto_enter(struct trace_event_raw_sys_enter *ctx)
     if (!pid)
         return 0;
 
-    handle_socket_payload(pid, (__u32)ctx->args[0], (void *)ctx->args[1],
+    handle_socket_payload(ctx, pid, (__u32)ctx->args[0], (void *)ctx->args[1],
                           (__u64)ctx->args[2], HTTP_EGRESS);
     return 0;
 }
@@ -1633,7 +1740,7 @@ static __always_inline void flush_sock_read(__u32 pid, long ret)
         return;
 
     if (ret > 0)
-        handle_socket_payload(pid, args->fd, (void *)args->buf,
+        handle_socket_payload(NULL, pid, args->fd, (void *)args->buf,
                               (__u64)ret, HTTP_INGRESS);
 
     bpf_map_delete_elem(&sock_read_args_map, &pid_tgid);
@@ -1715,7 +1822,7 @@ int trace_raw_sock_enter(struct trace_event_raw_sys_enter *ctx)
         break;
     case __NR_write:
     case __NR_sendto:
-        handle_socket_payload(pid, fd, (void *)ctx->args[1], (__u64)ctx->args[2],
+        handle_socket_payload(ctx, pid, fd, (void *)ctx->args[1], (__u64)ctx->args[2],
                               HTTP_EGRESS);
         break;
     case __NR_read:

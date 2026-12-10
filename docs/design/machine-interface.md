@@ -74,7 +74,9 @@ A frame without a symbol has `module` and `module_off` (its file and the offset 
 is in a file, only `addr` otherwise. A stack taken on an event rather than sampled has a
 `trigger`: `{"kind":"syscall","syscall":"openat","nr":56}` (`--stack-on`; same `tid` and `ts`
 as the `syscall` event, when `-S` emits one for that call),
-`{"kind":"signal","signal":"SIGSEGV","sig":11,"code":1,"to":PID}` (`--stack-on signals`) or
+`{"kind":"signal","signal":"SIGSEGV","sig":11,"code":1,"to":PID}` (`--stack-on signals`),
+`{"kind":"http","proto":"http/1.1"|"h2","conn":N}` (`--stack-on http` with `-H`: the code that
+sent a request, taken at the write that starts it; its `ts` is the request's `stack_ts`) or
 `{"kind":"probe","at":"/path/lib.so+0x1234"}` (`--stack-at`). `session.start` then has
 `"stack":{"freq":N,"on":"...","at":"..."}`.
 
@@ -86,6 +88,7 @@ as the `syscall` event, when `-S` emits one for that call),
 | `conn` | connection id: stable for every message of one connection |
 | `kind` | `request` / `response` |
 | `reply_to` | for a response, the `id` of its request (a link by id, not by text) |
+| `stack_ts` | for a request, with `--stack-on http`: the `ts` of the `stack` event taken when it was sent (same `pid`) |
 | `proto` | `http/1.1`, `http/2` |
 | `source` | `tls` / `cleartext` |
 | `pid`, `tid`, `comm` | who sent or received it |

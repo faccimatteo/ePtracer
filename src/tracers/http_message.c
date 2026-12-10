@@ -46,6 +46,7 @@ struct http_stream {
 	struct conn_info_t conn;
 	__u64  first_ts;
 	__u64  last_ts;
+	__u64  stack_ts;         /* --stack-on http: the stack of the write that began it */
 	char  *data;
 	size_t len;
 	size_t cap;
@@ -858,6 +859,9 @@ static void http_message_json(const struct http_stream *ctx, unsigned int id,
 	json_str(&e, "kind", is_response ? "response" : "request");
 	if (is_response && reply_to)
 		json_uint(&e, "reply_to", reply_to);
+	/* the "ts" of the stack event taken when it was sent (--stack-on http) */
+	if (!is_response && ctx->stack_ts)
+		json_uint(&e, "stack_ts", json_boot_to_wall(ctx->stack_ts));
 
 	/* the start line: "VERSION STATUS REASON" or "METHOD TARGET VERSION" */
 	eol = 0;
@@ -1251,6 +1255,7 @@ static void http_stream_push(const struct http_event_t *ev)
 		stream->tid = ev->tid;
 		stream->conn = ev->conn;
 		stream->first_ts = ev->timestamp_ns;
+		stream->stack_ts = ev->stack_ts;
 		stream->lost_bytes = 0;
 		memcpy(stream->comm, ev->comm, sizeof(stream->comm));
 	}
@@ -1285,6 +1290,7 @@ static void http_stream_push(const struct http_event_t *ev)
 			if (stream->len > 0) {
 				memmove(stream->data, stream->data + consumed, stream->len);
 				stream->first_ts = ev->timestamp_ns;
+				stream->stack_ts = ev->stack_ts;
 				continue;
 			}
 			return;

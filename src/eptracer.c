@@ -1154,6 +1154,10 @@ int main(int argc, char **argv)
 	stack_on_flags = stack_on_parse(args.stack_on, stack_on_nrs);
 	if (stack_on_flags < 0 || stack_at_parse(args.stack_at) < 0)
 		return 1;
+	if ((stack_on_flags & STACK_ON_HTTP) && !args.show_http) {
+		log_info("[-] --stack-on http: the requests are only seen with -H, ignored");
+		stack_on_flags &= ~STACK_ON_HTTP;
+	}
 	if (args.json && json_start() < 0) {
 		log_error("[!] Cannot set up the JSON event stream on stdout");
 		return 1;
@@ -1363,7 +1367,10 @@ int main(int argc, char **argv)
 		http_thread_arguments.program = args.program;
 		http_thread_arguments.ssl_lib = args.ssl_lib;
 		http_thread_arguments.follow_forks = args.follow_forks;
-		http_thread_arguments.tls_only = args.tls_only;
+		/* -I splice leaves the socket capture programs out (see
+		 * select_bpf_programs()): with it, -H reads TLS alone */
+		http_thread_arguments.tls_only = args.tls_only || splice;
+		http_thread_arguments.tls_probes_only = splice;
 		http_thread_arguments.http_only = args.http_only;
 		http_thread_arguments.chunk_view = args.http_chunks;
 		http_thread_arguments.decode_bodies = !args.http_raw;

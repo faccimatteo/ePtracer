@@ -8,7 +8,8 @@
  * in the BPF program at the event itself:
  *
  *   --stack-on openat,mprotect,ptrace,signals   system calls by name, "signals"
- *                                               for the fault signals
+ *                                               for the fault signals, "http"
+ *                                               for each request (with -H)
  *   --stack-at /system/lib64/libfoo.so+0x1234   a uprobe on a file offset, as
  *                                               printed for frames without a
  *                                               symbol
@@ -122,7 +123,8 @@ static const char *stack_signal_name(int sig)
  * stack_on_parse
  *
  * Description:
- * --stack-on: comma separated system call names or numbers, and "signals".
+ * --stack-on: comma separated system call names or numbers, "signals", and
+ * "http" for the requests -H captures.
  * Sets one byte per system call in `nrs` (STACK_ON_MAX_NR of them).
  *
  * Return:
@@ -146,6 +148,10 @@ static int stack_on_parse(const char *spec, unsigned char *nrs)
 			flags |= STACK_ON_SIGNALS;
 			continue;
 		}
+		if (!strcasecmp(tok, "http")) {
+			flags |= STACK_ON_HTTP;
+			continue;
+		}
 		if (tok[0] >= '0' && tok[0] <= '9') {
 			nr = strtol(tok, &end, 10);
 			if (*end)
@@ -157,7 +163,7 @@ static int stack_on_parse(const char *spec, unsigned char *nrs)
 		}
 		if (nr < 0 || nr >= STACK_ON_MAX_NR) {
 			log_error("[!] --stack-on: '%s' is not a system call this build knows "
-				  "(a name like openat, a number, or 'signals')", tok);
+				  "(a name like openat, a number, 'signals' or 'http')", tok);
 			free(copy);
 			return -1;
 		}

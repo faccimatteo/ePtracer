@@ -50,6 +50,7 @@ struct http2_half {
 	int    open;
 	int    saw_pseudo;          /* the block being decoded carried pseudo headers */
 	__u64  first_ts;
+	__u64  stack_ts;            /* --stack-on http: the write that opened it */
 	struct http2_buf headers;   /* rendered "name: value" lines */
 	struct http2_buf body;      /* concatenated DATA payloads */
 	char   start_line[HTTP_URL_MAX];
@@ -334,6 +335,7 @@ static void render_http2_message(struct http2_conn *conn, struct http2_stream *s
 	context.tid = conn->tid;
 	context.conn = conn->conn;
 	context.first_ts = half->first_ts;
+	context.stack_ts = half->stack_ts;
 	memcpy(context.comm, conn->comm, sizeof(context.comm));
 
 	if (http2_buf_append(&message, half->start_line, strlen(half->start_line)) < 0 ||
@@ -554,7 +556,7 @@ static int http2_decode_block(struct http2_conn *conn, struct http2_half *half)
  * __u64 timestamp: capture timestamp of the chunk carrying the frame.
  * */
 static void http2_handle_frame(struct http2_conn *conn, const char *frame,
-			       __u32 payload_len, __u64 timestamp)
+			       __u32 payload_len, __u64 timestamp, __u64 stack_ts)
 {
 	const char *payload = frame + HTTP2_FRAME_HEADER_LEN;
 	__u8 type = (__u8)frame[3];
@@ -588,6 +590,7 @@ static void http2_handle_frame(struct http2_conn *conn, const char *frame,
 	if (!half->open) {
 		half->open = 1;
 		half->first_ts = timestamp;
+		half->stack_ts = stack_ts;
 	}
 
 	/* Padding and priority fields sit around the useful payload */
@@ -761,7 +764,7 @@ static void http2_stream_push(const struct http_event_t *ev)
 		if (offset + HTTP2_FRAME_HEADER_LEN + payload_len > conn->frames.len)
 			break;
 
-		http2_handle_frame(conn, frame, payload_len, ev->timestamp_ns);
+		http2_handle_frame(conn, frame, payload_len, ev->timestamp_ns, ev->stack_ts);
 		offset += HTTP2_FRAME_HEADER_LEN + payload_len;
 	}
 

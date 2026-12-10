@@ -51,6 +51,8 @@ int main(void)
 	memset(nrs, 0, sizeof(nrs));
 	CHECK(stack_on_parse("signals", nrs) == STACK_ON_SIGNALS, "signals alone");
 	CHECK(stack_on_parse("63", nrs) == STACK_ON_SYSCALLS && nrs[63], "a number");
+	CHECK(stack_on_parse("openat,http", nrs) == (STACK_ON_SYSCALLS | STACK_ON_HTTP), "http");
+	CHECK(stack_on_parse("HTTP", nrs) == STACK_ON_HTTP, "http alone, any case");
 	CHECK(stack_on_parse("opnat", nrs) < 0, "a typo accepted");
 	CHECK(stack_on_parse("100000", nrs) < 0, "out of range accepted");
 	CHECK(stack_on_parse("", nrs) == 0, "empty");

@@ -178,7 +178,7 @@ static int parse_args(int argc, char **argv, struct arguments *args)
 		OPT_BOOLEAN('S', "show-syscall",    &args->show_syscall,    "system calls",                  NULL, 0, 0),
 		OPT_BOOLEAN('s', "show-stacktrace", &args->show_stacktrace, "stack traces",                  NULL, 0, 0),
 		OPT_BOOLEAN('H', "show-http",       &args->show_http,       "HTTP traffic, TLS included, printed here with bodies decoded", NULL, 0, 0),
-		OPT_STRING ( 0 , "stack-on",        &args->stack_on,        "stack of the target at each of these system calls (comma separated names, e.g. openat,mprotect,ptrace) and, with 'signals', at each fault signal it raises (SIGSEGV, SIGTRAP, SIGABRT...)", NULL, 0, 0),
+		OPT_STRING ( 0 , "stack-on",        &args->stack_on,        "stack of the target at each of these system calls (comma separated names, e.g. openat,mprotect,ptrace) and, with 'signals', at each fault signal it raises (SIGSEGV, SIGTRAP, SIGABRT...); with 'http' and -H, at each request it sends", NULL, 0, 0),
 		OPT_STRING ( 0 , "stack-at",        &args->stack_at,        "stack of the target at each call of FILE+OFFSET (comma separated), the form -s prints frames without a symbol in: /system/lib64/libfoo.so+0x1234", NULL, 0, 0),
 		OPT_STRING ('I', "intercept",       &args->intercept,       "HTTP traffic through a proxy (Burp, Caido) at HOST:PORT or PORT, bare -I: " EPTRACER_DEFAULT_PROXY ". TLS spliced: pinning holds, no CA to trust", NULL, 0, 0),
 

@@ -1373,7 +1373,11 @@ void *http_tracer(void *http_tracer_arguments)
 		log_debug("[+] %d TLS probes installed", tls_probes);
 
 	log_debug("[+] Attaching socket tracepoints...");
-	if (attach_socket_probes(skel) < 0) {
+	if (arguments->tls_probes_only) {
+		/* -I splice: no cleartext capture, and no socket peer either: the
+		 * TLS payloads come without the server address */
+		log_debug("[+] Socket capture off with the TLS splice: TLS payloads only");
+	} else if (attach_socket_probes(skel) < 0) {
 		log_error("[!] Failed to attach socket tracepoints");
 		return NULL;
 	}

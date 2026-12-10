@@ -29,7 +29,7 @@ One static binary per architecture, root only, nothing to install on the target.
 | --- | --- | --- |
 | Syscall tracing | `-S` | Every syscall of the process, with decoded arguments |
 | Stack sampling | `-s` | User and kernel frames, symbolized |
-| Stacks on events | `--stack-on`, `--stack-at` | Which code made a syscall (`openat`, `mprotect`, `ptrace`…), raised a fault signal, or ran a given offset of a stripped library |
+| Stacks on events | `--stack-on`, `--stack-at` | Which code made a syscall (`openat`, `mprotect`, `ptrace`…), sent an HTTP request, raised a fault signal, or ran a given offset of a stripped library |
 | HTTP/HTTPS decoding | `-H` | Read inside the process, so certificate pinning does not apply. HTTP/1.x and HTTP/2 messages come out whole, byte for byte |
 | Real interception | `-I` | The proxy can stall, edit and drop requests. The app keeps its real TLS session (pinning holds) and ePtracer decrypts it with the app's own keys: no CA, no proxy settings, no iptables. HTTP/1.1, HTTP/2 and WebSocket; each request reaches the server at most once |
 | Android apps by package | `-a` | The whole app, started now or later, including TLS libraries loaded at run time or shipped inside the APK |
@@ -105,6 +105,8 @@ event itself:
 ```sh
 # the stack of every file open, memory made executable, ptrace, and fault signal
 sudo ./eptracer -P 4242 -S --stack-on openat,mprotect,ptrace,signals
+# which code sent each HTTP request
+sudo ./eptracer -P 4242 -H --stack-on http
 # the stack each time this code runs: a frame -s printed as "<no-symbol> libguard.so+0x1a2f0"
 sudo ./eptracer -a com.example.app --stack-at /data/app/.../lib/arm64/libguard.so+0x1a2f0
 ```
@@ -261,7 +263,8 @@ What to trace (any combination)
     -s, --show-stacktrace     stack traces
     --stack-on=<str>          stack of the target at each of these system calls (comma separated
                               names, e.g. openat,mprotect,ptrace) and, with 'signals', at each
-                              fault signal it raises (SIGSEGV, SIGTRAP, SIGABRT...)
+                              fault signal it raises (SIGSEGV, SIGTRAP, SIGABRT...); with 'http'
+                              and -H, at each request it sends
     --stack-at=<str>          stack of the target at each call of FILE+OFFSET (comma separated),
                               the form -s prints frames without a symbol in
     -H, --show-http           HTTP traffic, TLS included, printed here with bodies decoded

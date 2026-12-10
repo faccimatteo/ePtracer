@@ -612,7 +612,7 @@ static int splice_start_bridge(void)
 	}
 	splice_running = 1;
 	log_info("[+] TLS splice: set 127.0.0.1:%d as the upstream proxy of %s:%d "
-		 "(Burp: Settings > Network > Connections > Upstream proxy servers)",
+		 "(in the proxy's network or connection settings)",
 		 splice_bridge_upstream_port(), intercept_upstream_host, intercept_upstream_port);
 	if (intercept_server_proxy_host[0])
 		log_info("[+] TLS splice: the real servers are reached through the proxy at "

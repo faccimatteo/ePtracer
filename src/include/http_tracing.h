@@ -61,6 +61,10 @@ struct http_event_t {
      * reassemble messages: the SSL* pointer for TLS, (pid << 32 | fd) for
      * cleartext sockets. */
     __u64 stream_id;
+    /* --stack-on http: the timestamp (bpf_ktime_get_boot_ns) of the stack
+     * taken on the write this chunk comes from, 0 when none was. The stack
+     * event carries the same one, which is how the two are joined. */
+    __u64 stack_ts;
     __u32 pid;
     __u32 tid;
     __u32 data_len;       /* bytes actually copied in data[] */
@@ -107,6 +111,8 @@ struct http_tracer_args {
     int    chunk_view;        /* show raw chunks instead of reassembled messages */
     int    decode_bodies;     /* unchunk and decompress bodies, rewriting their headers */
     char  *dump_dir;          /* directory where each message is written verbatim */
+    int    tls_probes_only;   /* -I splice: the socket programs are not loaded,
+                               * TLS is read through the SSL probes alone */
 };
 
 void *http_tracer(void *http_tracer_arguments);
