@@ -127,9 +127,11 @@ OS and a `v*` tag attaches them to the release:
 | `eptracer-desktop-<v>-macos-universal.dmg` | the app (Apple silicon and Intel) |
 | `eptracer-desktop-<v>-windows-amd64-setup.exe` | an installer (WebView2 is fetched if missing), and the bare `.exe` |
 
-They are not signed yet. On macOS, the first opening is refused: right-click
-the app → Open, or `xattr -dr com.apple.quarantine /Applications/eptracer-desktop.app`.
-On Windows, SmartScreen asks to confirm (More info → Run anyway).
+They are not signed yet. On macOS (12 Monterey or later) the first opening is
+refused: try to open the app once, then System Settings → Privacy & Security →
+Open Anyway (since macOS 15, right-click → Open no longer offers it), or
+`xattr -dr com.apple.quarantine /Applications/eptracer-desktop.app`. On Windows
+(10 or later, 64-bit), SmartScreen asks to confirm (More info → Run anyway).
 
 To work on the UI alone in a browser, with a fake backend that streams sample
 events:

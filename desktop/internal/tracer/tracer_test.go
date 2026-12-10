@@ -2,6 +2,9 @@ package tracer
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -9,6 +12,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/faccimatteo/ePtracer/desktop/internal/osproc"
 )
 
 func TestArgv(t *testing.T) {
@@ -45,6 +50,9 @@ func TestArgv(t *testing.T) {
 		{"missing", Options{Target: "program", Program: "/nonexistent/x", Syscalls: true}, nil, "not found"},
 	}
 	for _, c := range cases {
+		if c.o.Target == "program" && !osproc.LocalTracing() && c.name != "missing" {
+			continue // a program to start is a local session: Linux only
+		}
 		got, err := c.o.Argv()
 		if c.err != "" {
 			if err == nil || !strings.Contains(err.Error(), c.err) {
@@ -90,15 +98,33 @@ func (r *recSink) Events(b []json.RawMessage) {
 }
 func (r *recSink) Ended(e End) { r.end = &e; close(r.ended) }
 
-// A fake tracer: emits a few events, then waits for stdin EOF like --json does.
-const fake = `printf '%s\n' '{"v":1,"seq":1,"ts":1,"type":"session.start"}' 'not json' '{"v":1,"seq":2,"ts":2,"type":"syscall","name":"openat"}'
-cat > /dev/null
-printf '%s\n' '{"v":1,"seq":3,"ts":3,"type":"session.stop","reason":"stdin"}'
-`
+// TestHelperProcess is the fake tracer the session tests run: this test
+// binary again, so that they need no shell and run on every OS.
+func TestHelperProcess(t *testing.T) {
+	switch os.Getenv("EPTRACER_TEST_HELPER") {
+	case "fake":
+		// a few events, then wait for stdin EOF like --json does
+		fmt.Println(`{"v":1,"seq":1,"ts":1,"type":"session.start"}`)
+		fmt.Println(`not json`)
+		fmt.Println(`{"v":1,"seq":2,"ts":2,"type":"syscall","name":"openat"}`)
+		io.Copy(io.Discard, os.Stdin)
+		fmt.Println(`{"v":1,"seq":3,"ts":3,"type":"session.stop","reason":"stdin"}`)
+		os.Exit(0)
+	case "boom":
+		fmt.Fprintln(os.Stderr, "boom")
+		os.Exit(1)
+	}
+}
+
+// helper is the command line of the fake tracer in the given mode.
+func helper(t *testing.T, mode string) []string {
+	t.Setenv("EPTRACER_TEST_HELPER", mode)
+	return []string{os.Args[0], "-test.run=^TestHelperProcess$"}
+}
 
 func TestSessionStopOnStdinEOF(t *testing.T) {
 	r := &recSink{ended: make(chan struct{})}
-	s, err := start([]string{"/bin/sh", "-c", fake}, r, Hooks{})
+	s, err := start(helper(t, "fake"), r, Hooks{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -119,7 +145,7 @@ func TestSessionStopOnStdinEOF(t *testing.T) {
 
 func TestSessionStartFailed(t *testing.T) {
 	r := &recSink{ended: make(chan struct{})}
-	if _, err := start([]string{"/bin/sh", "-c", "echo boom >&2; exit 1"}, r, Hooks{}); err != nil {
+	if _, err := start(helper(t, "boom"), r, Hooks{}); err != nil {
 		t.Fatal(err)
 	}
 	<-r.ended
@@ -129,6 +155,12 @@ func TestSessionStartFailed(t *testing.T) {
 }
 
 func TestListProcesses(t *testing.T) {
+	if !osproc.LocalTracing() {
+		if _, err := ListProcesses(); !errors.Is(err, ErrNoLocal) {
+			t.Fatalf("want ErrNoLocal off Linux, got %v", err)
+		}
+		return
+	}
 	ps, err := ListProcesses()
 	if err != nil {
 		t.Fatal(err)
