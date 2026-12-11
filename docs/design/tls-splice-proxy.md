@@ -1,7 +1,6 @@
 # Design: TLS Splice — traffico HTTPS di un binario verso Burp/Caido con il pinning attivo
 
 Stato: **proposta** · Branch di partenza: `http-decoder` · Data: 2026-10-29
-Contesto del prompt: [`PROMPT_CONTEXT.md`](PROMPT_CONTEXT.md)
 
 > Strumento di analisi per testing di sicurezza autorizzato (pentest, bug bounty, ricerca). La
 > feature va usata su processi/applicazioni di cui si ha il diritto di analizzare il traffico.
