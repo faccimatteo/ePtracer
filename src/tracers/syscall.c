@@ -173,8 +173,156 @@ void decode_syscall(const __u64 syscall_number, const void *args[6])
  * __u32 size: syscall event size.
  *
  * */
+/* A string the BPF side copied: at most MAX_BUF_SIZE bytes, NUL terminated
+ * unless it was cut */
+static void sys_json_str(struct json_ev *e, const char *key, const char *s)
+{
+	json_strn(e, key, s, strnlen(s, MAX_BUF_SIZE));
+}
+
+/*
+ * syscall_event_json
+ *
+ * Description:
+ * The --json form of a syscall event: the arguments by name, typed (numbers,
+ * strings, addresses as "0x..." strings), plus the six raw registers.
+ */
+static void syscall_event_json(const struct syscall_event_t *ev)
+{
+	static const char *const names[] = {
+		[EVENT_PTRACE] = "ptrace", [EVENT_READ] = "read", [EVENT_EXECVE] = "execve",
+		[EVENT_FORK] = "fork", [EVENT_CLONE] = "clone", [EVENT_MPROTECT] = "mprotect",
+		[EVENT_OPENAT] = "openat", [EVENT_MMAP] = "mmap", [EVENT_WRITE] = "write",
+		[EVENT_CHOWN] = "chown", [EVENT_MOUNT] = "mount", [EVENT_UMOUNT] = "umount",
+		[EVENT_IOCTL] = "ioctl", [EVENT_SETUID] = "setuid", [EVENT_SETGID] = "setgid",
+		[EVENT_CAPSET] = "capset", [EVENT_PRCTL] = "prctl", [EVENT_KEYCTL] = "keyctl",
+		[EVENT_OPEN] = "open",
+	};
+	const __u64 *a = ev->args;
+	struct json_ev e;
+	int i;
+
+	json_begin(&e, "syscall", json_boot_to_wall(ev->ts_ns));
+	json_int(&e, "pid", ev->pid);
+	json_int(&e, "tid", ev->tid);
+	json_str(&e, "name", (unsigned)ev->type < sizeof(names) / sizeof(*names) &&
+			     names[ev->type] ? names[ev->type] : "unknown");
+	json_obj_begin(&e, "args");
+	switch (ev->type) {
+	case EVENT_PTRACE:
+		json_int(&e, "request", (long)a[0]);
+		json_int(&e, "pid", (int)a[1]);
+		json_hex(&e, "addr", a[2]);
+		json_hex(&e, "data", a[3]);
+		break;
+	case EVENT_READ:
+	case EVENT_WRITE:
+		json_int(&e, "fd", (int)a[0]);
+		json_hex(&e, "buf", a[1]);
+		json_uint(&e, "count", a[2]);
+		break;
+	case EVENT_EXECVE:
+		sys_json_str(&e, "filename", ev->str1);
+		json_hex(&e, "argv", a[1]);
+		json_hex(&e, "envp", a[2]);
+		break;
+	case EVENT_FORK:
+		break;
+	case EVENT_CLONE:
+		json_uint(&e, "flags", a[0]);
+		json_hex(&e, "child_stack", a[1]);
+		json_hex(&e, "parent_tid", a[2]);
+		json_hex(&e, "child_tid", a[3]);
+		break;
+	case EVENT_MPROTECT:
+		json_hex(&e, "addr", a[0]);
+		json_uint(&e, "len", a[1]);
+		json_int(&e, "prot", (int)a[2]);
+		break;
+	case EVENT_OPENAT:
+		json_int(&e, "dfd", (int)a[0]);
+		sys_json_str(&e, "filename", ev->str1);
+		json_int(&e, "flags", (int)a[2]);
+		json_int(&e, "mode", (int)a[3]);
+		break;
+	case EVENT_OPEN:
+		sys_json_str(&e, "filename", ev->str1);
+		json_int(&e, "flags", (int)a[1]);
+		json_int(&e, "mode", (int)a[2]);
+		break;
+	case EVENT_MMAP:
+		json_hex(&e, "addr", a[0]);
+		json_uint(&e, "length", a[1]);
+		json_int(&e, "prot", (int)a[2]);
+		json_int(&e, "flags", (int)a[3]);
+		json_int(&e, "fd", (int)a[4]);
+		json_uint(&e, "off", a[5]);
+		break;
+	case EVENT_CHOWN:
+		sys_json_str(&e, "filename", ev->str1);
+		json_int(&e, "uid", (int)a[1]);
+		json_int(&e, "gid", (int)a[2]);
+		break;
+	case EVENT_MOUNT:
+		sys_json_str(&e, "source", ev->str1);
+		sys_json_str(&e, "target", ev->str2);
+		sys_json_str(&e, "fstype", ev->str3);
+		json_uint(&e, "flags", a[3]);
+		json_hex(&e, "data", a[4]);
+		break;
+	case EVENT_UMOUNT:
+		sys_json_str(&e, "target", ev->str1);
+		json_int(&e, "flags", (int)a[1]);
+		break;
+	case EVENT_IOCTL:
+		json_int(&e, "fd", (int)a[0]);
+		json_hex(&e, "cmd", a[1]);
+		json_hex(&e, "arg", a[2]);
+		break;
+	case EVENT_SETUID:
+		json_int(&e, "uid", (int)a[0]);
+		break;
+	case EVENT_SETGID:
+		json_int(&e, "gid", (int)a[0]);
+		break;
+	case EVENT_CAPSET:
+		json_hex(&e, "hdr", a[0]);
+		json_hex(&e, "data", a[1]);
+		break;
+	case EVENT_PRCTL:
+		json_int(&e, "option", (int)a[0]);
+		for (i = 1; i < 5; i++) {
+			char k[8];
+
+			snprintf(k, sizeof(k), "arg%d", i + 1);
+			json_uint(&e, k, a[i]);
+		}
+		break;
+	case EVENT_KEYCTL:
+		json_int(&e, "cmd", (int)a[0]);
+		for (i = 1; i < 5; i++) {
+			char k[8];
+
+			snprintf(k, sizeof(k), "arg%d", i + 1);
+			json_uint(&e, k, a[i]);
+		}
+		break;
+	}
+	json_obj_end(&e);
+	json_arr_begin(&e, "raw");
+	for (i = 0; i < 6; i++)
+		json_hex(&e, NULL, a[i]);
+	json_arr_end(&e);
+	json_emit(&e);
+}
+
 static int syscall_event_handler(void *ctx, void *data, size_t size)
 {
+	if (json_out_enabled()) {
+		syscall_event_json((const struct syscall_event_t *)data);
+		return 0;
+	}
+
 	struct timespec t_spec;
     clock_gettime(CLOCK_REALTIME, &t_spec);
     
@@ -184,7 +332,7 @@ static int syscall_event_handler(void *ctx, void *data, size_t size)
 
     switch(ev->type) {
         case EVENT_PTRACE:
-            snprintf(metric, sizeof(metric), "eptracer{pid=\"%d\", syscall=\"ptrace\", request=\"%d\", pid=\"%d\", addr=\"%p\", data=\"%p\"} %ld", 
+            snprintf(metric, sizeof(metric), "eptracer{pid=\"%d\", syscall=\"ptrace\", request=\"%d\", target=\"%d\", addr=\"%p\", data=\"%p\"} %ld", 
                      ev->pid, (int)ev->args[0], (int)ev->args[1], (void*)ev->args[2], (void*)ev->args[3], microseconds);
             break;
         case EVENT_READ:
@@ -209,6 +357,10 @@ static int syscall_event_handler(void *ctx, void *data, size_t size)
         case EVENT_OPENAT:
             snprintf(metric, sizeof(metric), "eptracer{pid=\"%d\", syscall=\"openat\", fd=\"%d\", filename=\"%s\", flags=\"%d\", mode=\"%d\"} %ld", 
                      ev->pid, (int)ev->args[0], ev->str1, (int)ev->args[2], (int)ev->args[3], microseconds);
+            break;
+        case EVENT_OPEN:
+            snprintf(metric, sizeof(metric), "eptracer{pid=\"%d\", syscall=\"open\", filename=\"%s\", flags=\"%d\", mode=\"%d\"} %ld",
+                     ev->pid, ev->str1, (int)ev->args[1], (int)ev->args[2], microseconds);
             break;
         case EVENT_MMAP:
             snprintf(metric, sizeof(metric), "eptracer{pid=\"%d\", syscall=\"mmap\", addr=\"%p\", length=\"%lu\", prot=\"%d\", flags=\"%d\", fd=\"%d\", off=\"%lu\"} %ld", 
@@ -277,6 +429,6 @@ void* syscall_tracer(void *syscall_tracer_arguments)
 	log_debug("[+] Ring buffer successfully created\n");
 
 	log_debug("[+] Polling events from ring buffer...\n");
-	while ((ret = ring_buffer__poll(ring_buf, 100)) >= 0) {}
+	while (!stop_requested && (ret = ring_buffer__poll(ring_buf, 100)) >= 0) {}
 	return NULL;
 }

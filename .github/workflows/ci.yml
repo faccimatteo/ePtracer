@@ -1,0 +1,426 @@
+name: ci
+
+# One static (musl) binary per architecture, valid for every Linux distribution
+# and for Android, then the same binary through three test matrices:
+#
+#   kernel   little-vm-helper VMs, one kernel each, 5.4 (must be refused) .. bpf-next
+#   distro   privileged containers on the runner kernel: the TLS libraries and
+#            paths each distribution ships, on x86_64 and arm64
+#   android  emulator, one API level each, 30..36 (30 has kernel 5.4, 31/32 no
+#            BTF: those must be refused)
+#
+# The desktop app is built for Linux, macOS and Windows with those binaries
+# embedded. A v* tag publishes the binaries and the desktop packages as a
+# GitHub release once everything passed.
+
+on:
+  push:
+    branches: [main, http-decoder]
+    tags: ["v*"]
+  pull_request:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # little-vm-helper images are published under <kernel>-<build date> tags
+  # (the action derives the image file name from that shape); bump the date
+  # to move every kernel of the matrix to a newer build at once
+  LVH_IMAGE_DATE: "20261021.083220"
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    name: build ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x86_64,  runner: ubuntu-24.04 }
+          - { arch: aarch64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Build the static binary (Alpine, musl)
+        run: ./scripts/build-static.sh
+
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        with:
+          go-version: stable
+          cache: false
+
+      - name: Build the Go test client
+        working-directory: tests/e2e/goclient
+        run: CGO_ENABLED=0 go build -trimpath -o ../../../dist/goclient-${{ matrix.arch }} .
+
+      - name: Unit tests
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libssl-dev libelf-dev >/dev/null
+          bench/run_unit.sh
+
+      - name: Smoke test
+        run: |
+          file dist/eptracer-${{ matrix.arch }}
+          dist/eptracer-${{ matrix.arch }} --help >/dev/null
+          sudo dist/eptracer-${{ matrix.arch }} --check
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: dist-${{ matrix.arch }}
+          path: dist/
+          if-no-files-found: error
+
+  # The desktop app for each OS, with the Android binaries of `build` embedded.
+  # Processes of this computer can be traced on Linux only (eBPF): there the
+  # package also carries the local tracer. macOS and Windows trace Android
+  # devices. Unsigned: macOS asks to confirm the first opening, Windows
+  # SmartScreen too.
+  desktop:
+    name: desktop ${{ matrix.os }}
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: linux-x86_64,  runner: ubuntu-24.04,     platform: linux/amd64,      arch: x86_64 }
+          - { os: linux-aarch64, runner: ubuntu-24.04-arm, platform: linux/arm64,      arch: aarch64 }
+          - { os: macos,         runner: macos-15,         platform: darwin/universal }
+          - { os: windows,       runner: windows-2025,     platform: windows/amd64 }
+    runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        shell: bash
+        working-directory: desktop
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        with:
+          go-version-file: desktop/go.mod
+          # no cache: these packages are released, as the build job's
+          cache: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          package-manager-cache: false
+
+      - name: System libraries (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libgtk-3-dev libwebkit2gtk-4.1-dev >/dev/null
+
+      - name: NSIS (Windows installer)
+        if: runner.os == 'Windows'
+        run: |
+          if ! command -v makensis >/dev/null; then
+            choco install nsis --version=3.13.0 -y --no-progress
+            echo 'C:\Program Files (x86)\NSIS' >> "$GITHUB_PATH"
+          fi
+
+      # npm ci installs exactly the lockfile, checked against its hashes;
+      # wails build -s below then skips its own `npm install`, which could
+      # resolve other versions
+      - name: Frontend
+        working-directory: desktop/frontend
+        run: |
+          npm ci
+          npm run check
+          npm test
+          npm run build
+
+      - name: Go tests
+        run: go test ./internal/...
+
+      - name: Build
+        run: |
+          go install github.com/wailsapp/wails/v2/cmd/wails@v2.10.1
+          scripts/bundle-android.sh
+          extra=()
+          case "$RUNNER_OS" in
+            Linux) extra=(-tags webkit2_41) ;;
+            Windows) extra=(-nsis) ;;
+          esac
+          wails build -s -clean -trimpath -platform "${{ matrix.platform }}" "${extra[@]}"
+          ls -la build/bin
+
+      - name: Package
+        env:
+          ARCH: ${{ matrix.arch }}
+          OS: ${{ matrix.os }}
+        run: |
+          v=${GITHUB_REF_NAME//\//-}
+          mkdir out
+          case "$RUNNER_OS" in
+            Linux)
+              d="eptracer-desktop-$v-$OS"
+              mkdir "$d"
+              cp build/bin/eptracer-desktop "$d/"
+              cp "../dist/eptracer-$ARCH" "$d/eptracer"
+              cp build/linux/io.github.eptracer.policy "$d/"
+              chmod +x "$d/eptracer-desktop" "$d/eptracer"
+              tar czf "out/$d.tar.gz" "$d"
+              ;;
+            macOS)
+              app=build/bin/eptracer-desktop.app
+              codesign --force --deep --sign - "$app"   # ad-hoc: no identity
+              hdiutil create -volname ePtracer -srcfolder "$app" -ov -format UDZO \
+                "out/eptracer-desktop-$v-macos-universal.dmg"
+              ;;
+            Windows)
+              cp build/bin/eptracer-desktop-amd64-installer.exe \
+                "out/eptracer-desktop-$v-windows-amd64-setup.exe"
+              cp build/bin/eptracer-desktop.exe "out/eptracer-desktop-$v-windows-amd64.exe"
+              ;;
+          esac
+          ls -la out
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: desktop-${{ matrix.os }}
+          path: desktop/out/*
+          if-no-files-found: error
+
+  kernel:
+    name: kernel ${{ matrix.kernel }}
+    needs: build
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        kernel: ["5.10", "5.15", "6.1", "6.6", "6.12", "6.18", "7.2", "rhel9.7", "bpf-next"]
+        include:
+          # below the support floor: passes when ePtracer refuses to run
+          - kernel: "5.4"
+            expect: --expect-unsupported
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: dist-x86_64
+          path: dist
+
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          chmod +x dist/*
+
+      - name: Run the e2e suite in a ${{ matrix.kernel }} VM
+        uses: cilium/little-vm-helper@c8b0bfbae3bdda7bc69fb9cd370e4b74ce84986d # v0.0.33
+        with:
+          test-name: eptracer-${{ matrix.kernel }}
+          image: complexity-test
+          image-version: ${{ matrix.kernel }}-${{ env.LVH_IMAGE_DATE }}
+          host-mount: ./
+          install-dependencies: "true"
+          cmd: |
+            uname -a
+            if command -v apt-get >/dev/null; then
+              DEBIAN_FRONTEND=noninteractive apt-get update -qq || true
+              DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+                python3 openssl curl gnutls-bin ca-certificates >/dev/null || true
+            elif command -v dnf >/dev/null; then
+              dnf install -y -q python3 openssl curl gnutls-utils || true
+            fi
+            mountpoint -q /sys/kernel/tracing || mount -t tracefs nodev /sys/kernel/tracing || true
+            cd /host
+            EPTRACER=/host/dist/eptracer-x86_64 GO_CLIENT=/host/dist/goclient-x86_64 \
+              bash tests/e2e/run.sh --out /host/results ${{ matrix.expect }}
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: eptracer-kernel-${{ matrix.kernel }}
+          path: results/
+
+  distro:
+    name: distro ${{ matrix.image }} ${{ matrix.arch }}
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86_64, aarch64]
+        image:
+          - ubuntu:20.04          # OpenSSL 1.1.1, GnuTLS 3.6
+          - ubuntu:22.04
+          - ubuntu:24.04
+          - debian:12
+          - debian:13
+          - fedora:latest
+          - rockylinux/rockylinux:9
+          - alpine:3.22           # musl userland
+          - opensuse/tumbleweed
+        include:
+          - { arch: x86_64,  runner: ubuntu-24.04 }
+          - { arch: aarch64, runner: ubuntu-24.04-arm }
+          # no arm64 image
+          - { arch: x86_64,  runner: ubuntu-24.04, image: "archlinux:latest" }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: dist-${{ matrix.arch }}
+          path: dist
+
+      - name: Run the e2e suite in ${{ matrix.image }}
+        run: |
+          chmod +x dist/*
+          tag="$(echo '${{ matrix.image }}' | tr '/:' '__')"
+          echo "TAG=$tag" >> "$GITHUB_ENV"
+          OUT="$PWD/results" GO_CLIENT="$PWD/dist/goclient-${{ matrix.arch }}" \
+            tests/distro/run.sh '${{ matrix.image }}'
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: eptracer-distro-${{ env.TAG }}-${{ matrix.arch }}
+          path: results/${{ env.TAG }}/
+
+  android:
+    name: android API ${{ matrix.api }}
+    needs: build
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        api: [33, 34, 35, 36]
+        include:
+          # passes when ePtracer refuses to run: Android 11 has kernel 5.4,
+          # the Android 12/12L emulator kernels (android12-5.10) have no BTF
+          - api: 30
+            expect: --expect-unsupported
+          - api: 31
+            expect: --expect-unsupported
+          - api: 32
+            expect: --expect-unsupported
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: dist-x86_64
+          path: dist
+
+      - uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad # v6
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          chmod +x dist/*
+
+      - name: Build the fixture app
+        run: tests/android/fixture/build.sh
+
+      - name: Run the e2e suite on the emulator
+        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
+        with:
+          api-level: ${{ matrix.api }}
+          target: google_apis
+          arch: x86_64
+          force-avd-creation: true
+          disable-animations: true
+          emulator-options: -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect
+          # the action runs every line of `script` on its own: keep it one line
+          script: tests/android/run.sh --out "$PWD/results" ${{ matrix.expect }}
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: eptracer-android-api${{ matrix.api }}
+          path: results/
+
+  report:
+    name: compatibility report
+    needs: [kernel, distro, android]
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: eptracer-*
+          path: results
+
+      - name: Compatibility table
+        run: tests/report.py results | tee -a "$GITHUB_STEP_SUMMARY"
+
+  release:
+    name: release
+    needs: [kernel, distro, android, desktop]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: dist-*
+          path: dl
+          merge-multiple: true
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: desktop-*
+          path: release
+          merge-multiple: true
+
+      - name: Package
+        run: |
+          for arch in x86_64 aarch64; do
+            cp "dl/eptracer-$arch" "release/eptracer-${GITHUB_REF_NAME}-linux-$arch"
+          done
+          chmod +x "release/eptracer-${GITHUB_REF_NAME}"-linux-*
+          (cd release && sha256sum eptracer-* > SHA256SUMS)
+          cat release/SHA256SUMS
+
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
+        with:
+          subject-path: release/eptracer-*
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" release/* --repo "$GITHUB_REPOSITORY" \
+            --title "ePtracer $GITHUB_REF_NAME" --generate-notes
