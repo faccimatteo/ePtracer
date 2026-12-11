@@ -14,7 +14,8 @@ import (
 	"github.com/faccimatteo/ePtracer/desktop/internal/tracer"
 )
 
-// DefaultBridgePort is ePtracer's default --bridge-port on the device.
+// DefaultBridgePort is ePtracer's default --bridge-port on the device, used
+// unless a proxy on this computer has that port (see bridgePort).
 const DefaultBridgePort = 8082
 
 // Options is what the user picked for an Android session.
@@ -35,6 +36,10 @@ type Options struct {
 	Proxy     string `json:"proxy"`
 	// ServerProxy: --server-proxy, for servers only that proxy can reach.
 	ServerProxy string `json:"serverProxy"`
+	// UpstreamPort: the port on this computer's loopback the device's bridge
+	// is forwarded to, the proxy's upstream. The user sets it in the proxy
+	// before the session starts (see Upstream); 0: any free one.
+	UpstreamPort int `json:"upstreamPort"`
 }
 
 // Plan is how the ports were wired, for the UI to tell the user.
@@ -74,6 +79,48 @@ func isLoopback(host string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
+// bridgePort is the device port of ePtracer's bridge, the proxy's upstream:
+// DefaultBridgePort, unless a proxy on this computer uses that port too. adb
+// reverse holds that port on the device for the proxy, so the bridge could not
+// listen there, and the proxy's upstream would lead back to the proxy itself.
+func (o Options) bridgePort() int {
+	taken := map[int]bool{}
+	for _, ep := range []string{o.Proxy, o.ServerProxy} {
+		if host, port, err := splitHostPort(ep); err == nil && isLoopback(host) {
+			taken[port] = true
+		}
+	}
+	p := DefaultBridgePort
+	for taken[p] {
+		p++
+	}
+	return p
+}
+
+// Upstream is the address the proxy must use as its upstream proxy for these
+// options, known before the session starts so the user sets it first: the
+// bridge's port when it is free on this computer (the same every session, so
+// the proxy keeps its setting), else the next free one. Start forwards it
+// when given back as UpstreamPort.
+func Upstream(o Options) string {
+	taken := map[int]bool{}
+	for _, ep := range []string{o.Proxy, o.ServerProxy} {
+		if _, port, err := splitHostPort(ep); err == nil {
+			taken[port] = true
+		}
+	}
+	for p := o.bridgePort(); p < o.bridgePort()+100 && p <= 65535; p++ {
+		if taken[p] {
+			continue
+		}
+		if l, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", p)); err == nil {
+			l.Close()
+			return fmt.Sprintf("127.0.0.1:%d", p)
+		}
+	}
+	return ""
+}
+
 // Argv is ePtracer's command line on the device (after the binary).
 func (o Options) Argv() ([]string, error) {
 	if !rePackage.MatchString(o.Package) {
@@ -111,6 +158,9 @@ func (o Options) Argv() ([]string, error) {
 				return nil, fmt.Errorf("server proxy: %w", err)
 			}
 			argv = append(argv, "--server-proxy", sp)
+		}
+		if bp := o.bridgePort(); bp != DefaultBridgePort {
+			argv = append(argv, "--bridge-port", strconv.Itoa(bp))
 		}
 	}
 	return append(argv, "--json"), nil
@@ -163,12 +213,25 @@ func wire(ctx context.Context, o Options, p *ports, plan *Plan) error {
 
 	// the device's bridge, for the proxy's upstream: the same port here
 	// when it is free, any free one otherwise
+	bridge := o.bridgePort()
 	local := "tcp:0"
-	if l, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", DefaultBridgePort)); err == nil {
+	if o.UpstreamPort > 0 {
+		// the port the user already set in the proxy: that one, or nothing
+		if o.UpstreamPort > 65535 {
+			return fmt.Errorf("upstream port %d is not a port", o.UpstreamPort)
+		}
+		l, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", o.UpstreamPort))
+		if err != nil {
+			return fmt.Errorf("127.0.0.1:%d, the upstream set in your proxy, is now taken by "+
+				"another program: go back, and set the new address in the proxy", o.UpstreamPort)
+		}
 		l.Close()
-		local = "tcp:" + strconv.Itoa(DefaultBridgePort)
+		local = "tcp:" + strconv.Itoa(o.UpstreamPort)
+	} else if l, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", bridge)); err == nil {
+		l.Close()
+		local = "tcp:" + strconv.Itoa(bridge)
 	}
-	out, err := run(ctx, o.Serial, "forward", local, "tcp:"+strconv.Itoa(DefaultBridgePort))
+	out, err := run(ctx, o.Serial, "forward", local, "tcp:"+strconv.Itoa(bridge))
 	if err != nil {
 		return err
 	}

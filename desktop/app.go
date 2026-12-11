@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/faccimatteo/ePtracer/desktop/internal/android"
+	"github.com/faccimatteo/ePtracer/desktop/internal/deskicon"
 	"github.com/faccimatteo/ePtracer/desktop/internal/osproc"
 	"github.com/faccimatteo/ePtracer/desktop/internal/recording"
 	"github.com/faccimatteo/ePtracer/desktop/internal/tracer"
@@ -117,6 +118,33 @@ func (a *App) AndroidInspect(serial string) android.Info {
 // AndroidPackages lists a device's apps.
 func (a *App) AndroidPackages(serial string, withSystem bool) ([]android.Package, error) {
 	return android.Packages(a.ctx, serial, withSystem)
+}
+
+// Icons returns the icons of processes (their Icon files) as data URIs.
+func (a *App) Icons(files []string) map[string]string {
+	out := make(map[string]string, len(files))
+	for _, f := range files {
+		if d := deskicon.Data(f); d != "" {
+			out[f] = d
+		}
+	}
+	return out
+}
+
+// AndroidIcon returns an app's launcher icon as a data URI, "" when it has
+// none that can be drawn or the device does not answer.
+func (a *App) AndroidIcon(serial, pkg string) string {
+	uri, err := android.Icon(a.ctx, serial, pkg)
+	if err != nil {
+		return ""
+	}
+	return uri
+}
+
+// AndroidUpstream is the address to set as the proxy's upstream proxy for
+// these options, before the session starts.
+func (a *App) AndroidUpstream(o android.Options) string {
+	return android.Upstream(o)
 }
 
 // StartAndroidSession starts tracing an app on a device. The plan says how

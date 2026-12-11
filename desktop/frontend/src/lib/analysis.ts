@@ -207,11 +207,30 @@ export interface ProxyState {
   // the device's clock may be off, an alert lasts a while from now
   failSeen: number
   recoveredSeen: number
+  // interception never started: the app talks to the servers directly and
+  // the proxy sees nothing, for the whole session
+  notStarted: boolean
+  // the errors that came before it, which say why (at most a few)
+  reasons: string[]
 }
 
 export function newProxyState(addr = ''): ProxyState {
-  return { addr, status: 'waiting', failures: 0, lastFail: 0, recovered: 0, failSeen: 0, recoveredSeen: 0 }
+  return {
+    addr,
+    status: 'waiting',
+    failures: 0,
+    lastFail: 0,
+    recovered: 0,
+    failSeen: 0,
+    recoveredSeen: 0,
+    notStarted: false,
+    reasons: [],
+  }
 }
+
+/** The tracer's word that -I could not be set up, after the error(s) saying why */
+const NOT_STARTED = /^\[!\] Interception could not be started/
+const MAX_REASONS = 4
 
 /**
  * Follows the proxy from the interception log: a connection to it refused or
@@ -220,6 +239,16 @@ export function newProxyState(addr = ''): ProxyState {
  */
 export function proxyEvent(p: ProxyState, ev: LogEvent): boolean {
   const m = ev.msg
+  if (NOT_STARTED.test(m)) {
+    if (p.notStarted) return false
+    p.notStarted = true
+    return true
+  }
+  // errors before interception is up may be why it does not start
+  if (ev.level === 'error' && !p.notStarted && p.status === 'waiting' && p.failures === 0) {
+    const r = m.replace(/^\[!\]\s*/, '')
+    if (p.reasons.length < MAX_REASONS && !p.reasons.includes(r)) p.reasons.push(r)
+  }
   const down =
     /proxy (\S+) unreachable/.exec(m) ??
     /(cannot reach the proxy|did not answer the CONNECT|refused the tunnel)/i.exec(m)

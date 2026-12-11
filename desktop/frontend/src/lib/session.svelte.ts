@@ -63,6 +63,8 @@ class Session {
   command = $state<string[]>([])
   meta = $state<SessionMeta | null>(null)
   plan = $state<AndroidPlan | null>(null)
+  // the user set plan.upstream in the proxy before starting: no reminder
+  upstreamSetBefore = $state(false)
   start = $state<SessionStart | null>(null)
   end = $state<End | null>(null)
   error = $state<string | null>(null)
@@ -144,6 +146,7 @@ class Session {
     this.error = null
     this.command = []
     this.plan = null
+    this.upstreamSetBefore = false
     this.recordingInfo = null
     this.version++
   }
@@ -183,6 +186,7 @@ class Session {
         if (o.intercept) this.proxy = newProxyState(o.proxy.trim() || '127.0.0.1:8080')
         const plan = await backend.startAndroid(o)
         this.plan = plan
+        this.upstreamSetBefore = o.upstreamPort > 0 && plan.upstream === `127.0.0.1:${o.upstreamPort}`
         this.command = plan.command
       },
     )

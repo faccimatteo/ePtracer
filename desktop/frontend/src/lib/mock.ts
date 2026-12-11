@@ -20,7 +20,8 @@ export function installMock() {
   ]
   // -H: a request and, most of the time, its response
   let hid = 0
-  const enc = (t: string) => btoa(t)
+  // UTF-8 first: btoa takes Latin-1 only, and the bodies have ellipses and the like
+  const enc = (t: string) => btoa(String.fromCharCode(...new TextEncoder().encode(t)))
   const calls: [string, string, string, number, string, string][] = [
     ['POST', 'api.example.com', '/v1/auth/token', 200, '{"grant_type":"password","username":"demo"}', '{"access_token":"eyJhbGciOi…","expires_in":3600}'],
     ['GET', 'api.example.com', '/v1/accounts?limit=20', 200, '', '{"items":[{"id":"acc_1","balance":1204.5},{"id":"acc_2","balance":88}],"next":null}'],
@@ -78,10 +79,24 @@ export function installMock() {
   }
   const procs: Process[] = [
     { pid: 48211, ppid: 1, comm: 'api-server', cmdline: '/opt/api/api-server --port 8080', user: 'me', uid: 1000, mine: true },
-    { pid: 47002, ppid: 2210, comm: 'firefox', cmdline: '/usr/lib/firefox/firefox', user: 'me', uid: 1000, mine: true },
-    { pid: 3120, ppid: 2210, comm: 'code', cmdline: '/usr/share/code/code --type=renderer', user: 'me', uid: 1000, mine: true },
+    { pid: 47002, ppid: 2210, comm: 'firefox', cmdline: '/usr/lib/firefox/firefox', user: 'me', uid: 1000, mine: true, icon: '/mock/browser.svg' },
+    { pid: 3120, ppid: 2210, comm: 'code', cmdline: '/usr/share/code/code --type=renderer', user: 'me', uid: 1000, mine: true, icon: '/mock/editor.svg' },
     { pid: 812, ppid: 1, comm: 'sshd', cmdline: 'sshd: /usr/sbin/sshd -D', user: 'root', uid: 0, mine: false },
   ]
+
+  // icons drawn here, as the backend hands them out: data URIs
+  const tile = (bg: string, fg: string, glyph: string) =>
+    'data:image/svg+xml;base64,' +
+    enc(
+      `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96"><rect width="96" height="96" rx="22" fill="${bg}"/>` +
+        `<text x="48" y="64" font-family="sans-serif" font-size="46" font-weight="700" text-anchor="middle" fill="${fg}">${glyph}</text></svg>`,
+    )
+  const mockIcons: Record<string, string> = {
+    '/mock/browser.svg': tile('#ff7139', '#fff', 'B'),
+    '/mock/editor.svg': tile('#1f6feb', '#fff', '{}'),
+    'com.example.bank.test': tile('#0b6e4f', '#fff', '€'),
+    'com.example.shop': tile('#ffd60a', '#111', 'S'),
+  }
 
   window.runtime = {
     EventsOn(name: string, cb: Cb) {
@@ -97,6 +112,11 @@ export function installMock() {
         LocalTracing: async () => !new URLSearchParams(location.search).has('nolocal'),
         Preflight: async () => pf,
         Processes: async () => procs,
+        Icons: async (files: string[]) => Object.fromEntries(files.filter((f) => mockIcons[f]).map((f) => [f, mockIcons[f]])),
+        AndroidIcon: async (_serial: string, pkg: string) => {
+          await new Promise((r) => setTimeout(r, 300))
+          return mockIcons[pkg] ?? ''
+        },
         PickProgram: async () => '/usr/bin/curl',
         StopSession: async () => {
           clearInterval(timer)
@@ -128,6 +148,7 @@ export function installMock() {
           { name: 'com.example.shop', uid: 10291, running: false, system: false },
           { name: 'org.example.notes', uid: 10283, running: false, system: false },
         ],
+        AndroidUpstream: async (o: AndroidOptions) => (/:8082$/.test(o.proxy.trim()) ? '127.0.0.1:8083' : '127.0.0.1:8082'),
         StartAndroidSession: async (o: AndroidOptions) => {
           seq = 0
           setTimeout(() => {
@@ -159,7 +180,7 @@ export function installMock() {
             }, 400)
           }, 600)
           return {
-            upstream: '127.0.0.1:8082',
+            upstream: o.upstreamPort ? '127.0.0.1:' + o.upstreamPort : '127.0.0.1:8082',
             reversed: [8090],
             command: ['adb', '-s', o.serial, 'shell', 'su', '-c', '/data/local/tmp/eptracer-desktop -a ' + o.package + ' -I ' + o.proxy + ' --json'],
           }

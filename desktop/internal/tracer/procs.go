@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/faccimatteo/ePtracer/desktop/internal/deskicon"
 	"github.com/faccimatteo/ePtracer/desktop/internal/osproc"
 )
 
@@ -22,6 +23,9 @@ type Process struct {
 	UID     int    `json:"uid"`
 	// Mine: run by the user of the app, the usual thing to trace.
 	Mine bool `json:"mine"`
+	// Icon: the icon file of the application it belongs to, for App.Icons;
+	// "" when none is known.
+	Icon string `json:"icon,omitempty"`
 }
 
 // ListProcesses reads /proc. Kernel threads (no command line) are left out,
@@ -60,6 +64,7 @@ func ListProcesses() ([]Process, error) {
 		}
 		p.User = name
 		p.Mine = p.UID == me
+		p.Icon = deskicon.For(p.PID, p.Exe, p.Comm, p.Cmdline)
 		out = append(out, p)
 	}
 	sort.Slice(out, func(i, j int) bool {

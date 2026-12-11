@@ -31,6 +31,11 @@ static binary run with `su`, nothing installed in the app.
 - **Stopping**: the tracer runs as root, so the app cannot signal it. It closes
   the tracer's stdin instead, and `--json` stops on EOF. If the app dies, the
   pipe closes as well, so a tracer is never left running.
+- **Binary**: `$EPTRACER`, next to the app, `/usr/lib/eptracer`, then the
+  static build embedded in a release build, written to the user's cache
+  (`~/.cache/eptracer/<hash>/`, mode 0700, checked against the embedded copy
+  each time): the app alone runs from any directory. A development build
+  embeds none and uses the repository's `eptracer`.
 - **Preflight**: `eptracer --check --json`, run without root, so it never asks
   for a password. BPF programs are only test-loaded by the real session.
 - **Events**: the Go side batches the NDJSON lines, every 100 ms or 1000
@@ -74,9 +79,11 @@ The stream format is described in
 | path | what |
 | --- | --- |
 | `internal/tracer/` | locating the binary, preflight, process list, sessions. No GUI dependency: `go test ./internal/...` runs anywhere |
-| `internal/android/` | adb: devices, apps, installing the binary, sessions and port mappings. `bundled/` holds the Android builds embedded in a release |
+| `internal/android/` | adb: devices, apps, installing the binary, sessions and port mappings; app icons read from the APK on the device (only the parts needed, vectors drawn as SVG) |
+| `internal/deskicon/` | the icon of a local process: its application's desktop entry (from its systemd scope or executable), then the icon theme |
+| `internal/bundle/` | the static builds embedded in a release (`bundled/`), for this computer and Android |
 | `internal/osproc/` | what differs per OS: process groups, no console window on Windows, local tracing on Linux only |
-| `scripts/bundle-android.sh` | copies `dist/eptracer-{aarch64,x86_64}` into `internal/android/bundled/` |
+| `scripts/bundle-android.sh` | copies `dist/eptracer-{aarch64,x86_64}` into `internal/bundle/bundled/` |
 | `app.go`, `main.go` | the Wails glue: methods the UI calls, events it receives |
 | `frontend/` | Svelte 5 + TypeScript + Vite |
 | `build/linux/io.github.eptracer.policy` | polkit action for packages, installed in `/usr/share/polkit-1/actions/` |
@@ -91,7 +98,8 @@ go install github.com/wailsapp/wails/v2/cmd/wails@v2.10.1
 ```
 
 Build ePtracer at the repository root (`make`). The app finds `../eptracer` when
-it runs from `desktop/`. Otherwise set `EPTRACER=/path/to/eptracer`.
+it runs from `desktop/`, and so does `build/bin/eptracer-desktop` from any
+directory. Otherwise set `EPTRACER=/path/to/eptracer`.
 
 ```sh
 cd desktop
@@ -104,8 +112,8 @@ npm --prefix frontend run check  # frontend types
 npm --prefix frontend test       # frontend analysis (Vitest)
 ```
 
-A release build embeds the Android binaries, so the app needs nothing else
-than adb (found on `$PATH`, `$ANDROID_HOME`, the Android Studio SDK of each OS,
+A release build embeds the static binaries, so on Linux the app is one file
+that runs from anywhere, and Android needs nothing else than adb (found on `$PATH`, `$ANDROID_HOME`, the Android Studio SDK of each OS,
 Homebrew, winget, Chocolatey or Scoop):
 
 ```sh

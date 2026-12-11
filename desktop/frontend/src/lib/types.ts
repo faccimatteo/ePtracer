@@ -153,6 +153,8 @@ export interface Process {
   user: string
   uid: number
   mine: boolean
+  /** the icon file of its application, for backend.icons */
+  icon?: string
 }
 
 export interface Options {
@@ -216,6 +218,8 @@ export interface AndroidOptions {
   intercept: boolean
   proxy: string
   serverProxy: string
+  /** the proxy's upstream, set in it before starting (AndroidUpstream); 0: any */
+  upstreamPort: number
 }
 
 export interface Opened {

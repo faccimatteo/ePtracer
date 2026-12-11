@@ -3,8 +3,10 @@ package android
 import (
 	"context"
 	"encoding/json"
+	"net"
 	"os"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -57,6 +59,13 @@ func TestArgv(t *testing.T) {
 	o = Options{Package: "com.x.y", HTTP: true}
 	if got, _ := o.Argv(); strings.Join(got, " ") != "-a com.x.y --stack-on http -H --json" {
 		t.Fatalf("http alone: %q", got)
+	}
+	// a proxy on this computer at the bridge's port: adb reverse holds that
+	// port on the device, so the bridge takes the next free one
+	o = Options{Package: "com.x.y", Intercept: true, Proxy: "127.0.0.1:8082", ServerProxy: "localhost:8083"}
+	if got, _ := o.Argv(); strings.Join(got, " ") !=
+		"-a com.x.y -I 127.0.0.1:8082 --server-proxy localhost:8083 --bridge-port 8084 --json" {
+		t.Fatalf("bridge port clash: %q", got)
 	}
 	bad := []Options{
 		{Package: "com.x.y", StackOn: "openat;reboot"},               // not a list
@@ -375,5 +384,29 @@ func (s *launchLogSink) Events(b []json.RawMessage) {
 		if ev.Type == "log" && strings.Contains(ev.Msg, "was not running") {
 			s.launched = ev.Msg
 		}
+	}
+}
+
+// The upstream is known before the session: the bridge's port when free here,
+// else the next free one, never the proxy's own port.
+func TestUpstream(t *testing.T) {
+	o := Options{Package: "com.x.y", Intercept: true, Proxy: "127.0.0.1:8080"}
+	first := Upstream(o)
+	if first == "" {
+		t.Skip("no free port near the bridge's")
+	}
+	l, err := net.Listen("tcp", first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	next := Upstream(o)
+	if next == "" || next == first {
+		t.Fatalf("taken %s, got %q", first, next)
+	}
+	_, port, _ := splitHostPort(next)
+	o.Proxy = "127.0.0.1:" + strconv.Itoa(port)
+	if got := Upstream(o); got == next {
+		t.Fatalf("the proxy's own port %s offered as its upstream", got)
 	}
 }

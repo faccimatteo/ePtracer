@@ -177,6 +177,17 @@ describe('proxy', () => {
     expect(proxyEvent(p, at('[bridge] 5.1 api.example.com/v1/me delivered (90 bytes)', 50))).toBe(false)
   })
 
+  it('knows when interception never started, and why', () => {
+    const p = newProxyState('127.0.0.1:8082')
+    const err = (msg: string, ts: number) => ({ ...log(msg, 'error'), ts, seq: ts })
+    expect(proxyEvent(p, err('[!] TLS splice: cannot listen on 127.0.0.1:8082 for the proxy', 1))).toBe(false)
+    expect(proxyEvent(p, err('[!] Interception could not be started, the traced process keeps talking to the network directly', 2))).toBe(true)
+    expect(p).toMatchObject({ notStarted: true, reasons: ['TLS splice: cannot listen on 127.0.0.1:8082 for the proxy'] })
+    // errors after it are not reasons
+    proxyEvent(p, err('[!] Splice of api.example.com:443: the server cannot be reached', 3))
+    expect(p.reasons).toHaveLength(1)
+  })
+
   it('takes a request sent again on a new connection for one, not a loss', () => {
     const r = new RetryTracker()
     const url = 'chat.example.com/api/agents?…'

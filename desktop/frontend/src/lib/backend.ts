@@ -25,6 +25,9 @@ interface GoApp {
   AndroidDevices(): Promise<AndroidDevice[] | null>
   AndroidInspect(serial: string): Promise<AndroidInfo>
   AndroidPackages(serial: string, withSystem: boolean): Promise<AndroidPackage[] | null>
+  AndroidUpstream(o: AndroidOptions): Promise<string>
+  AndroidIcon(serial: string, pkg: string): Promise<string>
+  Icons(files: string[]): Promise<Record<string, string> | null>
   StartAndroidSession(o: AndroidOptions): Promise<AndroidPlan>
   SaveRecording(suggested: string): Promise<string>
   OpenRecording(): Promise<Opened>
@@ -59,6 +62,9 @@ export const backend = {
   androidInspect: (serial: string) => app().AndroidInspect(serial),
   androidPackages: async (serial: string, withSystem: boolean) =>
     (await app().AndroidPackages(serial, withSystem)) ?? [],
+  androidUpstream: (o: AndroidOptions) => app().AndroidUpstream(o),
+  androidIcon: (serial: string, pkg: string) => app().AndroidIcon(serial, pkg),
+  icons: (files: string[]) => app().Icons(files),
   startAndroid: (o: AndroidOptions) => app().StartAndroidSession(o),
   saveRecording: (suggested: string) => app().SaveRecording(suggested),
   openRecording: () => app().OpenRecording(),

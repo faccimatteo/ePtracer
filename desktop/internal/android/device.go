@@ -3,16 +3,14 @@ package android
 import (
 	"bufio"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"strings"
 
+	"github.com/faccimatteo/ePtracer/desktop/internal/bundle"
 	"github.com/faccimatteo/ePtracer/desktop/internal/tracer"
 )
 
@@ -142,9 +140,9 @@ func LocalBinary(abi string) (string, error) {
 	if p, ok := firstFile(dirs, name); ok {
 		return filepath.Abs(p)
 	}
-	if p, err := bundledBinary(name); err == nil {
+	if p, err := bundle.Binary(name); err == nil {
 		return p, nil
-	} else if !errors.Is(err, errNotBundled) {
+	} else if !errors.Is(err, bundle.ErrNotBundled) {
 		return "", fmt.Errorf("the %s embedded in the app: %w", name, err)
 	}
 	// the repository's dist/, from desktop/ or anywhere below it
@@ -173,7 +171,7 @@ func firstFile(dirs []string, name string) (string, bool) {
 // ensureBinary pushes local to RemoteBinary unless an identical copy is
 // there already. Reports whether it pushed.
 func ensureBinary(ctx context.Context, serial, local string) (bool, error) {
-	sum, err := fileSHA256(local)
+	sum, err := bundle.FileSHA256(local)
 	if err != nil {
 		return false, err
 	}
@@ -192,17 +190,4 @@ func ensureBinary(ctx context.Context, serial, local string) (bool, error) {
 		return true, errors.New("the binary on the device does not match after the push")
 	}
 	return true, nil
-}
-
-func fileSHA256(p string) (string, error) {
-	f, err := os.Open(p)
-	if err != nil {
-		return "", err
-	}
-	defer f.Close()
-	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(h.Sum(nil)), nil
 }

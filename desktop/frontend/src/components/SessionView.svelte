@@ -108,7 +108,7 @@
   const proxyDown = $derived(live && proxy.status === 'down' && now - proxy.failSeen < ALERT_MS)
   const proxyBack = $derived(live && proxy.status === 'ok' && proxy.recovered > 0 && now - proxy.recoveredSeen < 6000)
   let dismissedAt = $state(0) // the failure the user closed the alert on
-  const showDown = $derived(proxyDown && dismissedAt !== proxy.failures)
+  const showDown = $derived(proxyDown && dismissedAt !== proxy.failures && !proxy.notStarted)
 
   // what each tab shows, for whoever opens it for the first time
   const about: Record<Tab, string> = {
@@ -144,15 +144,17 @@
       <span class="muted small tnum">{num(counts.total)} events</span>
       {#if session.meta?.intercept && proxy.addr}
         <span
-          class="proxy {proxy.status}"
-          title={proxy.status === 'down'
+          class="proxy {proxy.notStarted ? 'down' : proxy.status}"
+          title={proxy.notStarted
+            ? 'Interception could not be started: requests do not go through the proxy'
+            : proxy.status === 'down'
             ? `The proxy at ${proxy.addr} cannot be reached: requests do not go through it`
             : proxy.status === 'ok'
               ? `Requests go through the proxy at ${proxy.addr}`
               : `No request has gone through the proxy at ${proxy.addr} yet`}
         >
           <span class="pdot"></span>Proxy {proxy.addr}
-          <span class="pstate">{proxy.status === 'down' ? 'unreachable' : proxy.status === 'ok' ? 'connected' : 'waiting'}</span>
+          <span class="pstate">{proxy.notStarted ? 'not in use' : proxy.status === 'down' ? 'unreachable' : proxy.status === 'ok' ? 'connected' : 'waiting'}</span>
         </span>
       {/if}
     </div>
@@ -175,6 +177,21 @@
   {#if session.status === 'authorizing'}
     <div class="notice">Confirm with your password in the system dialog to start tracing.</div>
   {/if}
+  {#if session.meta?.intercept && proxy.notStarted}
+    <div class="alert" role="alert">
+      <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1.5 15 14H1L8 1.5Z" /><path d="M8 6v3.5M8 11.6v.1" /></svg>
+      <div class="atext">
+        <b>Interception is not active: your proxy sees nothing</b>
+        <span>
+          ePtracer could not set it up, so the app talks to the servers directly for this whole session. The rest
+          (system calls, stacks, HTTP read inside the app) is still recorded. Fix the cause and start a new session.
+        </span>
+        {#if proxy.reasons.length}
+          <pre class="selectable">{proxy.reasons.join('\n')}</pre>
+        {/if}
+      </div>
+    </div>
+  {/if}
   {#if showDown}
     <div class="alert" role="alert">
       <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1.5 15 14H1L8 1.5Z" /><path d="M8 6v3.5M8 11.6v.1" /></svg>
@@ -194,7 +211,7 @@
       <b>The proxy answers again</b> <span>Requests go through {proxy.addr} from now on.</span>
     </div>
   {/if}
-  {#if session.plan?.upstream && session.status !== 'ended'}
+  {#if session.plan?.upstream && !session.upstreamSetBefore && session.status !== 'ended' && !proxy.notStarted}
     <div class="notice upstream">
       One step in your proxy: set its <b>upstream proxy</b>, for every host (<code>*</code>), to
       <code class="selectable">{session.plan.upstream}</code>
@@ -273,6 +290,7 @@
   .atext b { font-size: var(--t-lg); }
   .atext span { color: var(--ink); }
   .atext span.muted { color: var(--ink-3); }
+  .atext pre { margin: 4px 0 0; padding: 8px 10px; border-radius: var(--radius-sm); background: var(--sunken); color: var(--ink); font-family: var(--mono); font-size: var(--t-sm); white-space: pre-wrap; overflow-wrap: anywhere; }
   .alert.ok { background: var(--ok-soft); color: var(--ok); padding: 9px 18px; align-items: baseline; gap: 8px; }
   .alert.ok span { color: var(--ink); }
   .body { flex: 1; min-height: 0; display: flex; flex-direction: column; }
